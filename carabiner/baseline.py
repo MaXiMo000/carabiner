@@ -18,6 +18,15 @@ from .finding import Finding
 
 BASELINE_PATH = pathlib.Path(".carabiner/baseline.json")
 
+# 2: fingerprints count repeats (finding.number). 1, written by carabiner 0.4
+# and earlier, accepted every repeat of a finding under one fingerprint.
+VERSION = 2
+
+
+class BaselineError(ValueError):
+    """The baseline exists and cannot be read. Never guessed at: read as empty
+    it fails every build, read as anything else it can hide a finding."""
+
 # Rule prefix -> engine, for entries written before the engine was recorded.
 _RULE_ENGINE = (("SECRET-", "secrets"), ("DEP-", "deps"), ("REPO", "repo"),
                 ("DOCK", "docker"), ("K8S", "kubernetes"), ("CI", "ci"),
@@ -56,11 +65,34 @@ class Scope:
 
 
 def load(root: pathlib.Path) -> dict[str, dict]:
+    """Accepted entries by fingerprint. Entries from a version 1 file are
+    marked legacy: each still stands for every repeat of its finding, as it
+    did when written, until `lock` rewrites it."""
     path = root / BASELINE_PATH
     if not path.exists():
         return {}
-    data = json.loads(path.read_text(encoding="utf-8", errors="replace") or "{}")
-    return data.get("accepted", {})
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace") or "{}")
+    except json.JSONDecodeError as e:
+        raise BaselineError(f"{BASELINE_PATH} is not valid JSON: {e}") from e
+    version = data.get("version", 1) if isinstance(data, dict) else None
+    if not isinstance(version, int) or version > VERSION:
+        raise BaselineError(f"{BASELINE_PATH} has format {version!r}; this carabiner "
+                            f"reads up to {VERSION}, so upgrade carabiner")
+    accepted = data.get("accepted") or {}
+    if version < 2:
+        accepted = {fp: {**e, "legacy": True} for fp, e in accepted.items()}
+    return accepted
+
+
+def entry_for(f: Finding, accepted: dict[str, dict]) -> dict | None:
+    """The entry that accepts this finding: its own, or the legacy entry its
+    first occurrence was accepted under, which covers every repeat."""
+    entry = accepted.get(f.fingerprint)
+    if entry is None:
+        first = accepted.get(f.base_fingerprint)
+        entry = first if first and first.get("legacy") else None
+    return entry
 
 
 def expired(entry: dict, today: str | None = None) -> bool:
@@ -101,7 +133,7 @@ def save(root: pathlib.Path, findings: list[Finding], scope: Scope,
     for f in findings:
         if f.rule == "ENGINE-ERROR":
             continue
-        prior = existing.get(f.fingerprint, {})
+        prior = entry_for(f, existing) or {}
         entry = {
             "engine": f.engine, "rule": f.rule, "path": f.path,
             "severity": f.severity, "message": f.message,
@@ -113,7 +145,7 @@ def save(root: pathlib.Path, findings: list[Finding], scope: Scope,
             entry["expires"] = deadline
         accepted[f.fingerprint] = entry
     path.write_text(json.dumps(
-        {"version": 1, "accepted": accepted}, indent=2, sort_keys=True) + "\n",
+        {"version": VERSION, "accepted": accepted}, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
     return len(accepted)
 
@@ -127,6 +159,6 @@ def partition(findings: list[Finding], accepted: dict[str, dict]
     """
     new, old = [], []
     for f in findings:
-        entry = accepted.get(f.fingerprint)
+        entry = entry_for(f, accepted)
         (old if entry and not expired(entry) else new).append(f)
     return new, old

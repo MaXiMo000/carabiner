@@ -52,6 +52,10 @@ without one "accepted" quietly means "forever".
 Findings are fingerprinted on `(engine, rule, path, normalized snippet)`, never
 on line numbers. Adding an import at the top of a file must not resurrect 400
 accepted findings; that's why baseline features elsewhere get abandoned.
+Repeats are counted: the same injection pasted into a second job is a second
+finding, so a baseline that accepted one fails on two. `lock` replaces only
+what it scanned -- `lock --engine repo` leaves every other engine's accepted
+findings alone, and a plain `lock` keeps what only `--all` can see.
 
 **The drill.** `carabiner drill` doesn't read configuration — it attacks the
 repo. It plants a private key and checks the installed pre-commit hooks actually

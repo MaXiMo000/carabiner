@@ -12,6 +12,7 @@ remediation, which is why those are reported one severity higher.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 import shutil
@@ -153,6 +154,28 @@ def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
             return [_err(f"unparseable report: {e}")]
 
 
+def _merge_history(tree: list[Finding], history: list[Finding]) -> list[Finding]:
+    """One credential, one problem, however many views of it there are.
+
+    History repeats collapse: every commit that touched a line holding the
+    secret reports it again, and editing around an accepted key must not make
+    it new. Working-tree repeats stay, because those are separate places in
+    the files -- with --redact, two different keys of the same shape in one
+    file look identical, and only the count tells them apart.
+
+    Severity is load-bearing, not cosmetic. A secret in the tree that is also
+    in history takes the history version: only that one carries the right
+    remediation -- rotate and purge, not just delete.
+    """
+    once: dict[str, Finding] = {}
+    for f in history:
+        once.setdefault(f.base_fingerprint, f)
+    out = [dataclasses.replace(once[f.base_fingerprint], line=f.line)
+           if f.base_fingerprint in once else f for f in tree]
+    seen = {f.base_fingerprint for f in tree}
+    return out + [f for fp, f in once.items() if fp not in seen]
+
+
 def _has_history(root: pathlib.Path) -> bool:
     return (root / ".git").exists()
 
@@ -182,7 +205,7 @@ def run(root: pathlib.Path, full: bool = False,
         return _scan_staged(binary, root)
     findings = _scan(binary, root, history=False)
     if full and _has_history(root):
-        findings += _scan(binary, root, history=True)
+        findings = _merge_history(findings, _scan(binary, root, history=True))
     if changed is not None:
         findings = [f for f in findings
                     if f.path in changed or f.rule == "ENGINE-ERROR"]

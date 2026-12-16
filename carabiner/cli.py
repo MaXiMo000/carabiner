@@ -21,7 +21,7 @@ from .engines import missing as engines_missing
 from .engines import networked as engines_networked
 from .engines import full_only as engines_full_only
 from .engines._tool import error as _engine_error
-from .finding import rank
+from .finding import number, rank
 from .report import gitlab, human, sarif
 
 
@@ -60,30 +60,13 @@ def _run(root: pathlib.Path, only: list[str] | None, full: bool = False,
         frozenset(n for n in ran if n not in failed
                   and engines_complete(n, root, full, changed)),
         None if changed is None else frozenset(changed))
-    return [f for f in dedupe(findings) if not cfg.ignored(f)], scope
+    return [f for f in number(findings) if not cfg.ignored(f)], scope
 
 
 def _collect(root: pathlib.Path, only: list[str] | None, full: bool = False,
              cfg: config.Config | None = None, offline: bool = False,
              changed: set[str] | None = None):
     return _run(root, only, full, cfg, offline, changed)[0]
-
-
-def dedupe(findings):
-    """Collapse identical findings, keeping the most severe.
-
-    Severity is load-bearing, not cosmetic. The same secret found in the working
-    tree AND in history is one problem, but only the history version carries the
-    right remediation -- rotate and purge, not just delete. Keeping whichever
-    arrived first would quietly downgrade it. Same rule covers two scanners
-    disagreeing about a CVE's severity: believe the worse one.
-    """
-    best: dict[str, object] = {}
-    for f in findings:
-        prior = best.get(f.fingerprint)
-        if prior is None or rank(f.severity) > rank(prior.severity):
-            best[f.fingerprint] = f
-    return list(best.values())
 
 
 TEMPLATE = """\
@@ -189,12 +172,11 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     try:
         cfg = config.load(root)
-    except config.ConfigError as e:
+        if args.command == "init":
+            return _init(root, args.dry_run)
+    except (config.ConfigError, baseline.BaselineError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-
-    if args.command == "init":
-        return _init(root, args.dry_run)
 
     if args.command == "fix":
         from . import fix
@@ -233,7 +215,15 @@ def main(argv: list[str] | None = None) -> int:
         skipped = [(n, hint) for n, hint in skipped if not engines_networked(n)]
         skipped += [(n, "--offline was requested; this engine needs the network")
                     for n in ALL if engines_networked(n)]
-    accepted_map = baseline.load(root)
+    try:
+        accepted_map = baseline.load(root)
+    except baseline.BaselineError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if args.command != "lock" and any(e.get("legacy") for e in accepted_map.values()):
+        print(f"note: {baseline.BASELINE_PATH} predates counted repeats, so a second "
+              "copy of an accepted finding still passes; run `carabiner lock --all` "
+              "once to count them", file=sys.stderr)
     new, accepted = baseline.partition(findings, accepted_map)
     gone = baseline.fixed(findings, accepted_map, scope)
 

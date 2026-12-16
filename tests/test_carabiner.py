@@ -160,12 +160,19 @@ def test_dedup_keeps_the_worse_severity():
     """The same secret in the working tree and in history is one problem, but
     only the history version carries the right fix. Collapsing to whichever
     arrived first would silently downgrade it."""
-    from carabiner.cli import dedupe
-    low = Finding("secrets", "SECRET-aws", "high", "a.py", "worktree", snippet="k=RED")
-    high = Finding("secrets", "SECRET-aws", "critical", "a.py", "history", snippet="k=RED")
-    check("same problem collapses to one finding", len(dedupe([low, high])), 1)
-    check("and keeps the critical one", dedupe([low, high])[0].severity, "critical")
-    check("order does not matter", dedupe([high, low])[0].severity, "critical")
+    from carabiner.engines.secrets import _merge_history
+    tree = Finding("secrets", "SECRET-aws", "high", "a.py", "worktree", snippet="k=RED", line=3)
+    hist = Finding("secrets", "SECRET-aws", "critical", "a.py", "history", snippet="k=RED", line=9)
+    got = _merge_history([tree], [hist, hist])
+    check("same problem collapses to one finding", len(got), 1)
+    check("and keeps the critical one", got[0].severity, "critical")
+    check("at the line it is on today", got[0].line, 3)
+    check("a secret only in history is still reported",
+          [f.message for f in _merge_history([], [hist, hist])], ["history"])
+    # With --redact two keys of one shape look identical. Only the count of
+    # working-tree places tells a second key from the first.
+    check("two places in the working tree stay two findings",
+          len(_merge_history([tree, tree], [hist])), 2)
 
 
 def test_secrets_integration_when_gitleaks_present():
@@ -353,6 +360,87 @@ def test_lock_never_accepts_a_check_that_did_not_run():
         check("and the failed engine's entries are kept", after, before)
 
 
+_ONE_JOB = ("on: issues\npermissions: {contents: read}\njobs:\n"
+            "  greet:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - run: echo \"${{ github.event.issue.title }}\"\n")
+_SAME_AGAIN = ("  label:\n    runs-on: ubuntu-latest\n    steps:\n"
+               "      - run: echo \"${{ github.event.issue.title }}\"\n")
+
+
+def _workflow_repo(tmp, body):
+    root = pathlib.Path(tmp)
+    wf = root / ".github" / "workflows" / "w.yml"
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text(body, encoding="utf-8")
+    return root, wf
+
+
+def test_a_repeat_of_an_accepted_finding_is_new():
+    """The fingerprint ignored how many times a finding occurs: a second job
+    with the same `${{ github.event.issue.title }}` injection, added to a file
+    whose first one was accepted, reported '0 new'."""
+    import tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, wf = _workflow_repo(tmp, _ONE_JOB)
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        wf.write_text(_ONE_JOB + _SAME_AGAIN, encoding="utf-8")
+        new, _ = baseline.partition(cli._collect(root, None), baseline.load(root))
+        check("the second injection is new", [f.rule for f in new], ["CI002"])
+        with _quiet():
+            check("and fails the build", cli.main(["scan", "--root", str(root)]), 1)
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        wf.write_text(_ONE_JOB.replace("greet", "only"), encoding="utf-8")
+        with _quiet():
+            check("one fewer is still accepted", cli.main(["scan", "--root", str(root)]), 0)
+        found = cli._collect(root, ["ci"])
+        check("repeats get their own fingerprints",
+              len({f.fingerprint for f in found}), len(found))
+
+
+def test_baselines_written_before_repeats_were_counted_still_hold():
+    """A 0.4 baseline accepted a finding under one fingerprint however many
+    times it occurred. Read strictly, upgrading would fail every repo with an
+    accepted repeat; read the old way, it holds until the next `lock`, which
+    writes the counted format."""
+    import contextlib, io, json as _json, tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, wf = _workflow_repo(tmp, _ONE_JOB + _SAME_AGAIN)
+        old = {f.fingerprint: {"rule": f.rule, "path": f.path, "severity": f.severity,
+                               "message": f.message, "first_seen": "2026-01-02",
+                               "reason": "accepted at carabiner init"}
+               for f in cli._collect(root, None) if not f.occurrence}
+        path = root / baseline.BASELINE_PATH
+        path.parent.mkdir()
+        path.write_text(_json.dumps({"version": 1, "accepted": old}), encoding="utf-8")
+        check("a 0.4 baseline collapsed the repeat into one entry",
+              sorted(e["rule"] for e in old.values()), ["CI002", "REPO001", "REPO003"])
+
+        err = io.StringIO()
+        with _quiet(), contextlib.redirect_stderr(err):
+            code = cli.main(["scan", "--root", str(root)])
+        check("it still accepts both repeats after the upgrade", code, 0)
+        check("and says how to start counting them", "carabiner lock" in err.getvalue(), True)
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        check("lock writes the counted format", data["version"], 2)
+        ci002 = [e for e in data["accepted"].values() if e["rule"] == "CI002"]
+        check("one entry per repeat", len(ci002), 2)
+        check("both keep the old entry's history",
+              {(e["first_seen"], e["reason"]) for e in ci002},
+              {("2026-01-02", "accepted at carabiner init")})
+        wf.write_text(_ONE_JOB + _SAME_AGAIN + _SAME_AGAIN.replace("label", "third"),
+                      encoding="utf-8")
+        with _quiet():
+            check("from then on a third one is new", cli.main(["scan", "--root", str(root)]), 1)
+
+
 def test_unscanned_debt_is_not_called_fixed():
     """`debt`, the scan report and the PR summary all counted every accepted
     entry a scan had not looked at as 'fixed'. A plain scan does not run the
@@ -456,14 +544,22 @@ def test_deps_parser_and_severity():
 def test_deps_dedups_across_scanners():
     """The whole point of canonical ids: the same advisory for the same package
     from two different tools is one finding, at the worse severity."""
-    from carabiner.cli import dedupe
+    from carabiner.engines.deps import _worst_per_advisory
     osv = Finding("deps", "DEP-CVE-2019-19844", "medium", "requirements.txt",
                   "django 2.2.0: takeover", snippet="django@2.2.0")
     other = Finding("deps", "DEP-CVE-2019-19844", "critical", "requirements.txt",
                     "django 2.2.0: takeover", snippet="django@2.2.0")
-    got = dedupe([osv, other])
+    got = _worst_per_advisory([osv, other])
     check("one advisory, one finding", len(got), 1)
     check("reported at the worse severity", got[0].severity, "critical")
+    # osv-scanner lists a GHSA and a PYSEC record for one CVE as two entries.
+    payload = {"results": [{"source": {"path": "requirements.txt"}, "packages": [{
+        "package": {"name": "django", "version": "2.2.0"},
+        "vulnerabilities": [{"id": "GHSA-6r97", "aliases": ["CVE-2019-19844"]},
+                            {"id": "PYSEC-2019-16", "aliases": ["CVE-2019-19844"]}]}]}]}
+    from carabiner.engines import deps
+    check("two database ids for one CVE are one finding",
+          [f.rule for f in deps._parse(payload, pathlib.Path("/"))], ["DEP-CVE-2019-19844"])
 
 
 def test_deps_stays_quiet_without_dependencies():

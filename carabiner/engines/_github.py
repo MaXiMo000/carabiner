@@ -426,6 +426,10 @@ def run(root: pathlib.Path) -> list[Finding]:
                 fix="pass named secrets explicitly under `secrets:`",
                 snippet=called))
 
+        # One unpinned action reference is one decision, however many steps
+        # use it: tokio reaches dtolnay/rust-toolchain@stable 34 times in a
+        # single workflow, and 34 identical findings is a wall, not a report.
+        pinned_seen: set[str] = set()
         for job_name, _job, step in _steps(doc):
             # CI002 -- script injection. The PR title becomes shell.
             script = str(step.get("run", ""))
@@ -451,7 +455,8 @@ def run(root: pathlib.Path) -> list[Finding]:
 
             # CI003 -- mutable action references.
             uses = str(step.get("uses", ""))
-            if uses and not uses.startswith((*_LOCAL, "docker://")):
+            if uses and uses not in pinned_seen and not uses.startswith((*_LOCAL, "docker://")):
+                pinned_seen.add(uses)
                 ref = uses.partition("@")[2]
                 if not ref or not _SHA.match(ref):
                     # Resolved on the first unpinned reference and not before:
@@ -468,11 +473,7 @@ def run(root: pathlib.Path) -> list[Finding]:
                         f"action `{uses}` is not pinned to a commit -- {why}",
                         fix="pin to a full 40-character commit SHA and let "
                             "Dependabot bump it",
-                        # Deliberately NOT keyed on the job: one unpinned action
-                        # reference is one decision, however many steps use it.
-                        # tokio reaches dtolnay/rust-toolchain@stable 34 times in
-                        # a single workflow, and 34 identical lines is a wall,
-                        # not a report. Dedup in the CLI collapses these.
+                        # Not keyed on the job: see pinned_seen above.
                         snippet=uses))
 
         # CI007 -- anyone's PR executes on your hardware.
