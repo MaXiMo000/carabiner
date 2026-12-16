@@ -44,7 +44,20 @@ def missing(root: pathlib.Path) -> str | None:
     return None if _bin() else INSTALL
 
 
-def _parse(payload: list[dict], in_history: bool) -> list[Finding]:
+def _relative(path: str, root: pathlib.Path) -> str:
+    """gitleaks names a working-tree file by the path it was told to scan, and
+    that is absolute here. Kept that way, one file has a different path -- so a
+    different fingerprint, and no baseline entry -- on every machine, no
+    `ignore:` glob matches it, and a repository cloned under a directory
+    called `tests` reads every secret as a fixture. History paths come from
+    git and are already relative."""
+    try:
+        return pathlib.Path(path).relative_to(root).as_posix()
+    except ValueError:
+        return path
+
+
+def _parse(payload: list[dict], in_history: bool, root: pathlib.Path) -> list[Finding]:
     """Split out from the subprocess call so it is testable without the binary.
 
     Fields are read defensively: gitleaks' JSON schema has moved between
@@ -56,7 +69,7 @@ def _parse(payload: list[dict], in_history: bool) -> list[Finding]:
         if not isinstance(item, dict):
             continue
         rule = str(item.get("RuleID") or item.get("Rule") or "unknown")
-        path = str(item.get("File") or item.get("file") or "?")
+        path = _relative(str(item.get("File") or item.get("file") or "?"), root)
         line = item.get("StartLine") or item.get("startLine")
         commit = str(item.get("Commit") or "")[:8]
         out.append(Finding(
@@ -129,7 +142,8 @@ def _scan(binary: str, root: pathlib.Path, history: bool) -> list[Finding]:
         if not report.exists():
             return []
         try:
-            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"), history)
+            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"),
+                          history, root)
         except (json.JSONDecodeError, ValueError) as e:
             return [_err(f"unparseable report: {e}")]
 
@@ -149,7 +163,8 @@ def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
         if not report.exists():
             return []
         try:
-            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"), False)
+            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"),
+                          False, root)
         except (json.JSONDecodeError, ValueError) as e:
             return [_err(f"unparseable report: {e}")]
 

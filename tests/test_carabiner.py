@@ -128,8 +128,9 @@ def test_secrets_parser():
         "StartLine": 12, "Description": "AWS Access Key",
         "Match": "aws_key = REDACTED", "Commit": "8f4b7f8486448",
     }]
-    worktree = secrets._parse(payload, in_history=False)
-    history = secrets._parse(payload, in_history=True)
+    root = pathlib.Path(__file__).resolve().parent / "tests" / "repo"
+    worktree = secrets._parse(payload, False, root)
+    history = secrets._parse(payload, True, root)
 
     check("worktree secret is high", worktree[0].severity, "high")
     check("secret in history is critical", history[0].severity, "critical")
@@ -138,8 +139,16 @@ def test_secrets_parser():
     check("rule id is namespaced", worktree[0].rule, "SECRET-aws-access-token")
     check("line is reported", worktree[0].line, 12)
 
-    garbage = secrets._parse([{"unexpected": "schema"}, "not a dict", None], False)
+    garbage = secrets._parse([{"unexpected": "schema"}, "not a dict", None], False, root)
     check("unknown schema degrades instead of raising", len(garbage), 1)
+
+    # gitleaks names a working-tree file by the absolute path it scanned.
+    absolute = [{**payload[0], "File": str(root / "config" / "settings.py")}]
+    got = secrets._parse(absolute, False, root)[0]
+    check("the path is made relative, so the fingerprint is the same on any machine",
+          (got.path, got.fingerprint), (worktree[0].path, worktree[0].fingerprint))
+    check("and a clone under a directory named tests is not read as a fixture",
+          got.severity, "high")
 
 
 def test_missing_tool_is_reported_not_swallowed():
