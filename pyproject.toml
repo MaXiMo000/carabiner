@@ -4,7 +4,7 @@
 # name differing from the command it installs is ordinary (python-dateutil
 # installs `dateutil`).
 name = "carabiner-sec"
-version = "0.4.1"
+version = "0.5.0"
 description = "Make any repo secure by default, keep it that way, and prove the controls fire."
 requires-python = ">=3.10"
 # Without this the PyPI page is blank, which is the first thing anyone
@@ -53,6 +53,19 @@ build-backend = "setuptools.build_meta"
 
 [tool.ruff]
 target-version = "py310"
+
+[tool.pyright]
+include = ["carabiner"]
+pythonVersion = "3.10"
+
+[tool.coverage.run]
+branch = true
+source = ["carabiner"]
+
+[tool.coverage.report]
+# A floor, not a target. The suite also drives the gitleaks and osv-scanner
+# paths where those tools are installed, so CI on Linux sits above it.
+fail_under = 80
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "S", "UP"]

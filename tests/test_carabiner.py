@@ -5,6 +5,7 @@ this build exactly as hard as a false negative -- a noisy security tool gets
 disabled, and a disabled tool is worse than no tool at all.
 """
 
+import contextlib
 import json
 import pathlib
 import sys
@@ -17,6 +18,8 @@ from carabiner.engines import ALL
 from carabiner.finding import Finding, redact
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+# A scan that ran every engine to completion.
+EVERYTHING = baseline.Scope(frozenset(ALL))
 FAILURES = []
 CHECKS = [0]
 
@@ -126,8 +129,9 @@ def test_secrets_parser():
         "StartLine": 12, "Description": "AWS Access Key",
         "Match": "aws_key = REDACTED", "Commit": "8f4b7f8486448",
     }]
-    worktree = secrets._parse(payload, in_history=False)
-    history = secrets._parse(payload, in_history=True)
+    root = pathlib.Path(__file__).resolve().parent / "tests" / "repo"
+    worktree = secrets._parse(payload, False, root)
+    history = secrets._parse(payload, True, root)
 
     check("worktree secret is high", worktree[0].severity, "high")
     check("secret in history is critical", history[0].severity, "critical")
@@ -136,8 +140,16 @@ def test_secrets_parser():
     check("rule id is namespaced", worktree[0].rule, "SECRET-aws-access-token")
     check("line is reported", worktree[0].line, 12)
 
-    garbage = secrets._parse([{"unexpected": "schema"}, "not a dict", None], False)
+    garbage = secrets._parse([{"unexpected": "schema"}, "not a dict", None], False, root)
     check("unknown schema degrades instead of raising", len(garbage), 1)
+
+    # gitleaks names a working-tree file by the absolute path it scanned.
+    absolute = [{**payload[0], "File": str(root / "config" / "settings.py")}]
+    got = secrets._parse(absolute, False, root)[0]
+    check("the path is made relative, so the fingerprint is the same on any machine",
+          (got.path, got.fingerprint), (worktree[0].path, worktree[0].fingerprint))
+    check("and a clone under a directory named tests is not read as a fixture",
+          got.severity, "high")
 
 
 def test_missing_tool_is_reported_not_swallowed():
@@ -158,12 +170,19 @@ def test_dedup_keeps_the_worse_severity():
     """The same secret in the working tree and in history is one problem, but
     only the history version carries the right fix. Collapsing to whichever
     arrived first would silently downgrade it."""
-    from carabiner.cli import dedupe
-    low = Finding("secrets", "SECRET-aws", "high", "a.py", "worktree", snippet="k=RED")
-    high = Finding("secrets", "SECRET-aws", "critical", "a.py", "history", snippet="k=RED")
-    check("same problem collapses to one finding", len(dedupe([low, high])), 1)
-    check("and keeps the critical one", dedupe([low, high])[0].severity, "critical")
-    check("order does not matter", dedupe([high, low])[0].severity, "critical")
+    from carabiner.engines.secrets import _merge_history
+    tree = Finding("secrets", "SECRET-aws", "high", "a.py", "worktree", snippet="k=RED", line=3)
+    hist = Finding("secrets", "SECRET-aws", "critical", "a.py", "history", snippet="k=RED", line=9)
+    got = _merge_history([tree], [hist, hist])
+    check("same problem collapses to one finding", len(got), 1)
+    check("and keeps the critical one", got[0].severity, "critical")
+    check("at the line it is on today", got[0].line, 3)
+    check("a secret only in history is still reported",
+          [f.message for f in _merge_history([], [hist, hist])], ["history"])
+    # With --redact two keys of one shape look identical. Only the count of
+    # working-tree places tells a second key from the first.
+    check("two places in the working tree stay two findings",
+          len(_merge_history([tree, tree], [hist])), 2)
 
 
 def test_secrets_integration_when_gitleaks_present():
@@ -255,7 +274,7 @@ def _ratchet_body(tmp):
     findings = scan(FIXTURES / "ci_unpinned_action")
     check("fixture has findings to accept", len(findings) > 0, True)
 
-    n = baseline.save(tmp, findings)
+    n = baseline.save(tmp, findings, EVERYTHING)
     check("all findings accepted", n, len(findings))
 
     new, accepted = baseline.partition(findings, baseline.load(tmp))
@@ -265,6 +284,396 @@ def _ratchet_body(tmp):
     fresh = Finding("ci", "CI001", "critical", "new.yml", "brand new")
     new2, _ = baseline.partition(findings + [fresh], baseline.load(tmp))
     check("a new finding still fails", [f.rule for f in new2], ["CI001"])
+
+
+def _quiet():
+    import contextlib, io
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+def _adopted_repo(tmp):
+    """A repo whose baseline holds a ci and a repo finding from a scan, plus
+    the kind of entries only `--all` produces: a dependency advisory and a
+    secret that is in history alone."""
+    import shutil
+    from carabiner.cli import _run
+    root = pathlib.Path(tmp) / "r"
+    shutil.copytree(FIXTURES / "ci_no_permissions", root)
+    (root / "SECURITY.md").unlink()
+    dep = Finding("deps", "DEP-CVE-2019-19844", "critical", "requirements.txt",
+                  "django 2.2.0: account takeover", snippet="django@2.2.0")
+    hist = Finding("secrets", "SECRET-private-key", "critical", "old/id_rsa",
+                   "Private Key (in history, commit 8f4b7f84)", snippet="REDACTED")
+    found, scope = _run(root, None, full=True)
+    baseline.save(root, found + [dep, hist], scope, reason="accepted at init")
+    return root, dep, hist
+
+
+def test_lock_replaces_only_what_it_scanned():
+    """`lock` rebuilt the whole baseline from whatever it had just scanned. A
+    plain `lock` dropped the dependency and history-secret entries that only
+    `--all` can see, and `lock --engine repo` wiped every accepted CI finding,
+    along with its first_seen date, reason and expiry."""
+    import tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, dep, hist = _adopted_repo(tmp)
+        before = baseline.load(root)
+        check("the adopted baseline holds ci, repo, deps and secrets entries",
+              sorted({e["rule"][:4] for e in before.values()}),
+              ["CI00", "DEP-", "REPO", "SECR"])
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        check("a plain lock keeps what only --all can see", baseline.load(root), before)
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root), "--engine", "repo"])
+        check("lock --engine repo leaves every other engine's entries alone",
+              baseline.load(root), before)
+
+        # Inside its scope, lock still prunes what has been fixed.
+        (root / "SECURITY.md").write_text("Report privately.\n", encoding="utf-8")
+        with _quiet():
+            cli.main(["lock", "--root", str(root), "--engine", "repo"])
+        after = baseline.load(root)
+        check("a fixed finding in scope is pruned",
+              sorted(e["rule"] for e in after.values()),
+              sorted(e["rule"] for e in before.values() if e["rule"] != "REPO003"))
+        check("and what stays keeps its history",
+              after[dep.fingerprint]["reason"], "accepted at init")
+
+
+def test_lock_never_accepts_a_check_that_did_not_run():
+    """A scanner that failed is not debt to accept: locking its ENGINE-ERROR
+    would hide the broken check for good. Nor is its silence evidence that
+    what it accepted before has been fixed."""
+    import tempfile
+    from carabiner import cli
+
+    def boom(root, full=False, changed=None):
+        raise RuntimeError("engine bug")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _dep, _hist = _adopted_repo(tmp)
+        before = baseline.load(root)
+        original = ALL["ci"].run
+        ALL["ci"].run = boom
+        try:
+            with _quiet():
+                cli.main(["lock", "--root", str(root)])
+        finally:
+            ALL["ci"].run = original
+        after = baseline.load(root)
+        check("the failure is not accepted",
+              [e for e in after.values() if e["rule"] == "ENGINE-ERROR"], [])
+        check("and the failed engine's entries are kept", after, before)
+
+
+_ONE_JOB = ("on: issues\npermissions: {contents: read}\njobs:\n"
+            "  greet:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - run: echo \"${{ github.event.issue.title }}\"\n")
+_SAME_AGAIN = ("  label:\n    runs-on: ubuntu-latest\n    steps:\n"
+               "      - run: echo \"${{ github.event.issue.title }}\"\n")
+
+
+def _workflow_repo(tmp, body):
+    root = pathlib.Path(tmp)
+    wf = root / ".github" / "workflows" / "w.yml"
+    wf.parent.mkdir(parents=True, exist_ok=True)
+    wf.write_text(body, encoding="utf-8")
+    return root, wf
+
+
+def test_a_repeat_of_an_accepted_finding_is_new():
+    """The fingerprint ignored how many times a finding occurs: a second job
+    with the same `${{ github.event.issue.title }}` injection, added to a file
+    whose first one was accepted, reported '0 new'."""
+    import tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, wf = _workflow_repo(tmp, _ONE_JOB)
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        wf.write_text(_ONE_JOB + _SAME_AGAIN, encoding="utf-8")
+        new, _ = baseline.partition(cli._collect(root, None), baseline.load(root))
+        check("the second injection is new", [f.rule for f in new], ["CI002"])
+        with _quiet():
+            check("and fails the build", cli.main(["scan", "--root", str(root)]), 1)
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        wf.write_text(_ONE_JOB.replace("greet", "only"), encoding="utf-8")
+        with _quiet():
+            check("one fewer is still accepted", cli.main(["scan", "--root", str(root)]), 0)
+        found = cli._collect(root, ["ci"])
+        check("repeats get their own fingerprints",
+              len({f.fingerprint for f in found}), len(found))
+
+
+def test_baselines_written_before_repeats_were_counted_still_hold():
+    """A 0.4 baseline accepted a finding under one fingerprint however many
+    times it occurred. Read strictly, upgrading would fail every repo with an
+    accepted repeat; read the old way, it holds until the next `lock`, which
+    writes the counted format."""
+    import contextlib, io, json as _json, tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, wf = _workflow_repo(tmp, _ONE_JOB + _SAME_AGAIN)
+        old = {f.fingerprint: {"rule": f.rule, "path": f.path, "severity": f.severity,
+                               "message": f.message, "first_seen": "2026-01-02",
+                               "reason": "accepted at carabiner init"}
+               for f in cli._collect(root, None) if not f.occurrence}
+        path = root / baseline.BASELINE_PATH
+        path.parent.mkdir()
+        path.write_text(_json.dumps({"version": 1, "accepted": old}), encoding="utf-8")
+        check("a 0.4 baseline collapsed the repeat into one entry",
+              sorted(e["rule"] for e in old.values()), ["CI002", "REPO001", "REPO003"])
+
+        err = io.StringIO()
+        with _quiet(), contextlib.redirect_stderr(err):
+            code = cli.main(["scan", "--root", str(root)])
+        check("it still accepts both repeats after the upgrade", code, 0)
+        check("and says how to start counting them", "carabiner lock" in err.getvalue(), True)
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        data = _json.loads(path.read_text(encoding="utf-8"))
+        check("lock writes the counted format", data["version"], 2)
+        ci002 = [e for e in data["accepted"].values() if e["rule"] == "CI002"]
+        check("one entry per repeat", len(ci002), 2)
+        check("both keep the old entry's history",
+              {(e["first_seen"], e["reason"]) for e in ci002},
+              {("2026-01-02", "accepted at carabiner init")})
+        wf.write_text(_ONE_JOB + _SAME_AGAIN + _SAME_AGAIN.replace("label", "third"),
+                      encoding="utf-8")
+        with _quiet():
+            check("from then on a third one is new", cli.main(["scan", "--root", str(root)]), 1)
+
+
+def _debt_fixed(root):
+    return (_json_of(["debt", "--root", str(root), "--json"]) or {}).get("fixed")
+
+
+def test_scope_edges_found_in_review():
+    """What a scan could not read, or was told to ignore, is neither fixed nor
+    replaced; an engine with nothing left to read has read everything."""
+    import tempfile
+    from carabiner import config as C
+    with tempfile.TemporaryDirectory() as tmp:
+        root, wf = _workflow_repo(tmp, _ONE_JOB)
+        with _quiet():
+            cli_main = __import__("carabiner.cli", fromlist=["main"]).main
+            cli_main(["lock", "--root", str(root)])
+        before = baseline.load(root)
+
+        # A workflow that no longer parses was skipped, not cleaned.
+        wf.write_text(_ONE_JOB + "  broken: [\n", encoding="utf-8")
+        check("an unparseable file's findings are not called fixed", _debt_fixed(root), 0)
+        with _quiet():
+            cli_main(["lock", "--root", str(root)])
+        check("and lock keeps what was accepted in it",
+              {fp: e for fp, e in baseline.load(root).items() if fp in before}, before)
+
+        # An ignore rule hides findings; it does not fix them.
+        wf.write_text(_ONE_JOB, encoding="utf-8")
+        (root / C.CONFIG_NAME).write_text(
+            "ignore:\n  - check: CI002\n    reason: tracked in the security backlog\n", encoding="utf-8")
+        check("an ignored finding is not called fixed", _debt_fixed(root), 0)
+        with _quiet():
+            cli_main(["lock", "--root", str(root)])
+        check("and lock leaves its entry as it was",
+              [e["first_seen"] for e in baseline.load(root).values() if e["rule"] == "CI002"],
+              [e["first_seen"] for e in before.values() if e["rule"] == "CI002"])
+        (root / C.CONFIG_NAME).unlink()
+
+        # Every workflow deleted: the ci engine has nothing to read, so its
+        # entries are fixed -- not kept forever, waiting to accept a re-added file.
+        wf.unlink()
+        wf.parent.rmdir()
+        check("an engine with nothing left to read reports its entries fixed",
+              _debt_fixed(root) >= 1, True)
+        with _quiet():
+            cli_main(["lock", "--root", str(root)])
+        check("and lock prunes them", [e for e in baseline.load(root).values() if e["rule"] == "CI002"], [])
+
+
+def test_a_partial_scan_never_weakens_what_a_full_one_accepted():
+    """A plain lock reads no history, so it saw only the working-tree copy of a
+    secret that --all had accepted from history -- and overwrote the entry
+    with the tree's lower severity and its 'just delete it' remedy."""
+    import dataclasses, tempfile
+    from carabiner import cli
+    from carabiner.engines import secrets
+    tree = Finding("secrets", "SECRET-aws", "high", "app.py", "AWS key", snippet="aws=REDACTED")
+    hist = dataclasses.replace(tree, severity="critical",
+                               message="AWS key (in history, commit 8f4b7f84)")
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, _ONE_JOB)
+        baseline.save(root, [hist], EVERYTHING)
+        saved = (secrets.available, secrets.run, secrets.missing)
+        secrets.available = lambda root: True
+        secrets.missing = lambda root: None
+        secrets.run = lambda root, full=False, changed=None: [tree]
+        try:
+            with _quiet():
+                cli.main(["lock", "--root", str(root), "--expires", "30"])
+        finally:
+            secrets.available, secrets.run, secrets.missing = saved
+        entry = baseline.load(root)[tree.fingerprint]
+        check("the history entry keeps its severity and message",
+              (entry["severity"], entry["message"]), (hist.severity, hist.message))
+        check("while the new deadline still applies", "expires" in entry, True)
+
+
+def test_an_accepted_engine_error_is_never_honoured():
+    """lock no longer accepts ENGINE-ERROR, but a baseline written by 0.4 can
+    hold one. Matched, it kept a broken scanner silent for good -- and a
+    failed engine is out of scope, so lock could never remove it."""
+    import json as _json, tempfile
+    from carabiner import cli
+    from carabiner.engines._tool import error
+
+    def boom(root, full=False, changed=None):
+        raise RuntimeError("engine bug")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, _ONE_JOB)
+        err = error("ci", "ci", "engine bug")
+        path = root / baseline.BASELINE_PATH
+        path.parent.mkdir()
+        path.write_text(_json.dumps({"version": 1, "accepted": {err.fingerprint: {
+            "rule": err.rule, "path": err.path, "severity": err.severity, "message": err.message,
+            "first_seen": "2026-01-02", "reason": "accepted at carabiner init"}}}), encoding="utf-8")
+        original = ALL["ci"].run
+        ALL["ci"].run = boom
+        try:
+            check("the failure is new, not accepted",
+                  _exit_code(["scan", "--root", str(root), "--fail-on", "low"]), 1)
+            with _quiet():
+                cli.main(["lock", "--root", str(root)])
+        finally:
+            ALL["ci"].run = original
+        check("and lock drops the old entry",
+              [e for e in baseline.load(root).values() if e["rule"] == "ENGINE-ERROR"], [])
+
+
+def test_review_findings_on_engine_and_drill_accuracy():
+    """Smaller edges from the same review, each a wrong answer on a real shape."""
+    import subprocess, tempfile
+    from carabiner import drill
+    from carabiner.engines import _github, ci as C, secrets
+
+    def ci009(files):
+        with tempfile.TemporaryDirectory() as tmp:
+            wfs = pathlib.Path(tmp) / ".github" / "workflows"
+            wfs.mkdir(parents=True)
+            for name, body in files.items():
+                (wfs / name).write_text(body, encoding="utf-8")
+            return {f.severity for f in C.run(pathlib.Path(tmp)) if f.rule == "CI009"}
+    caller = ("on:\n  workflow_run:\n    workflows: [{up}]\n"
+              "permissions: {{contents: read}}\njobs:\n  j:\n"
+              "    uses: other-org/repo/.github/workflows/x.yml@main\n    secrets: inherit\n")
+    check("two workflows sharing a name share their triggers",
+          ci009({"a.yml": "name: Upstream\non: pull_request\njobs: {}\n",
+                 "b.yml": "name: Upstream\non: {schedule: [{cron: '0 5 * * *'}]}\njobs: {}\n",
+                 "c.yml": caller.format(up="Upstream")}), {"high"})
+    check("an unnamed workflow is named by its path, as GitHub names it",
+          ci009({"up.yml": "on: {schedule: [{cron: '0 5 * * *'}]}\njobs: {}\n",
+                 "c.yml": caller.format(up=".github/workflows/up.yml")}), {"medium"})
+
+    # The CI000 snippet held the parser's line and column, so its fingerprint
+    # changed with every edit above the error.
+    def ci000(prefix):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _wf = _workflow_repo(tmp, prefix + "on: push\njobs: [\n")
+            return [f.fingerprint for f in C.run(root) if f.rule == "CI000"]
+    check("a parse failure keeps its fingerprint when lines are added above it",
+          ci000(""), ci000("# a comment\n\n"))
+
+    # .git is a file in a worktree, so .git/shallow was never there to find.
+    with tempfile.TemporaryDirectory() as tmp:
+        src, shallow = pathlib.Path(tmp) / "src", pathlib.Path(tmp) / "shallow"
+        git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        src.mkdir()
+        subprocess.run([*git, "init", "-q"], cwd=src, check=True)
+        for n in "12":
+            (src / "f").write_text(n, encoding="utf-8")
+            subprocess.run([*git, "commit", "-qam", n] if n == "2" else [*git, "add", "f"],
+                           cwd=src, check=True)
+            if n == "1":
+                subprocess.run([*git, "commit", "-qm", n], cwd=src, check=True)
+        subprocess.run(["git", "clone", "-q", "--depth", "1", src.as_uri(), str(shallow)], check=True)
+        subprocess.run([*git, "worktree", "add", "-q", str(pathlib.Path(tmp) / "wt")],
+                       cwd=shallow, check=True)
+        check("a full clone's history is complete", secrets.complete(src, True, None), True)
+        check("a shallow clone's is not", secrets.complete(shallow, True, None), False)
+        check("nor a worktree of one", secrets.complete(pathlib.Path(tmp) / "wt", True, None), False)
+
+    # DRILL014: a job's check name, with expressions, matrix legs and callers.
+    for job, checks, want in (
+            ("Test ${{ matrix.os }}", ["Test ubuntu-latest"], True),
+            ("${{ matrix.os }} security", ["ubuntu-latest security"], True),
+            ("scan", ["scan (ubuntu-latest, 3.13)"], True),
+            ("security", ["security / carabiner"], True),
+            ("T ${{ matrix.os }}", ["Totally unrelated"], False),
+            ("lint", ["lint-docs"], False)):
+        check(f"{job!r} is required by {checks}: {want}", drill._required(job, checks), want)
+
+    # A job that calls a local reusable workflow running carabiner is a
+    # security job too; its checks are named `caller / inner`.
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, "on: pull_request\njobs:\n  sec:\n"
+                                        "    uses: ./.github/workflows/scan.yml\n")
+        (root / ".github" / "workflows" / "scan.yml").write_text(
+            "on: workflow_call\njobs:\n  carabiner:\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: carabiner scan --all\n", encoding="utf-8")
+        check("the calling job is found", _github.security_jobs(root), {"sec", "carabiner"})
+
+
+def test_an_unreadable_baseline_is_an_error_not_an_empty_one():
+    """Read as empty, a broken baseline fails every build; read as anything
+    else it can hide a finding. Either way the answer is to say so."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, _ONE_JOB)
+        path = root / baseline.BASELINE_PATH
+        path.parent.mkdir()
+        for body in ("{not json", '{"version": 99, "accepted": {}}',
+                     '{"version": 2, "accepted": ["a"]}'):
+            path.write_text(body, encoding="utf-8")
+            check(f"{body!r} stops scan and lock with exit 2",
+                  (_exit_code(["scan", "--root", str(root)]),
+                   _exit_code(["lock", "--root", str(root)])), (2, 2))
+            check("and lock leaves it as it was", path.read_text(encoding="utf-8"), body)
+
+
+def test_unscanned_debt_is_not_called_fixed():
+    """`debt`, the scan report and the PR summary all counted every accepted
+    entry a scan had not looked at as 'fixed'. A plain scan does not run the
+    deps engine, so its advisories were announced as fixed on every PR."""
+    import contextlib, io, tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, dep, _hist = _adopted_repo(tmp)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["debt", "--root", str(root)])
+        check("debt does not call unscanned entries fixed", "fixed" in out.getvalue(), False)
+        summary = pathlib.Path(tmp) / "s.md"
+        with _quiet():
+            cli.main(["scan", "--root", str(root), "--summary", str(summary)])
+        check("nor does the PR summary", "fixed" in summary.read_text(encoding="utf-8"), False)
+
+        entries = baseline.load(root)
+        everything = baseline.Scope(frozenset({"ci", "repo", "deps", "secrets"}))
+        check("an entry in scope and not found is fixed",
+              [e["rule"] for e in baseline.fixed([], entries, everything)
+               if e["rule"].startswith("DEP-")], [dep.rule])
+        diff = baseline.Scope(everything.engines, frozenset({"requirements.txt"}))
+        check("under --diff only the changed files can be fixed",
+              sorted(e["path"] for e in baseline.fixed([], entries, diff)),
+              ["requirements.txt"])
 
 
 def test_scan_is_fast_enough():
@@ -342,14 +751,22 @@ def test_deps_parser_and_severity():
 def test_deps_dedups_across_scanners():
     """The whole point of canonical ids: the same advisory for the same package
     from two different tools is one finding, at the worse severity."""
-    from carabiner.cli import dedupe
+    from carabiner.engines.deps import _worst_per_advisory
     osv = Finding("deps", "DEP-CVE-2019-19844", "medium", "requirements.txt",
                   "django 2.2.0: takeover", snippet="django@2.2.0")
     other = Finding("deps", "DEP-CVE-2019-19844", "critical", "requirements.txt",
                     "django 2.2.0: takeover", snippet="django@2.2.0")
-    got = dedupe([osv, other])
+    got = _worst_per_advisory([osv, other])
     check("one advisory, one finding", len(got), 1)
     check("reported at the worse severity", got[0].severity, "critical")
+    # osv-scanner lists a GHSA and a PYSEC record for one CVE as two entries.
+    payload = {"results": [{"source": {"path": "requirements.txt"}, "packages": [{
+        "package": {"name": "django", "version": "2.2.0"},
+        "vulnerabilities": [{"id": "GHSA-6r97", "aliases": ["CVE-2019-19844"]},
+                            {"id": "PYSEC-2019-16", "aliases": ["CVE-2019-19844"]}]}]}]}
+    from carabiner.engines import deps
+    check("two database ids for one CVE are one finding",
+          [f.rule for f in deps._parse(payload, pathlib.Path("/"))], ["DEP-CVE-2019-19844"])
 
 
 def test_deps_stays_quiet_without_dependencies():
@@ -627,9 +1044,50 @@ def test_drill_never_passes_what_it_could_not_check():
         check("unverified is not silence", api[0].severity, "low")
 
 
+@contextlib.contextmanager
+def _github_api(routes: dict):
+    """A local server answering like api.github.com, with drill.API pointed at
+    it, so the drills go through the real _get. `routes` maps a path to a JSON
+    payload, or to a status code for an answer with no body -- GitHub's own
+    204 among them. Anything else is a 404."""
+    import http.server
+    import threading
+    from unittest import mock
+
+    from carabiner import drill
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            answer = routes.get(self.path, 404)
+            status, body = ((answer, b"") if isinstance(answer, int)
+                            else (200, json.dumps(answer).encode()))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with mock.patch.object(drill, "API", f"http://127.0.0.1:{server.server_address[1]}"):
+            yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# The job DRILL014 looks for: the one that runs carabiner.
+_SECURITY_WORKFLOW = {".github/workflows/security.yml": (
+    "on: pull_request\npermissions: {contents: read}\njobs:\n"
+    "  carabiner:\n    runs-on: ubuntu-latest\n    steps:\n"
+    "      - run: pip install carabiner-sec && carabiner scan --all\n")}
+
+
 def _github_drill(routes: dict, files: dict | None = None) -> dict:
-    """Run the GitHub-API drills against a fake API. `routes` maps an API
-    path to a payload, or to "HTTP 404"-style error text. Returns
+    """Run the GitHub-API drills against _github_api. Returns
     {rule: [finding, ...]}."""
     import os
     import tempfile
@@ -637,25 +1095,19 @@ def _github_drill(routes: dict, files: dict | None = None) -> dict:
 
     from carabiner import drill
 
-    def fake_get(path, token):
-        got = routes.get(path, "HTTP 404")
-        return (None, got) if isinstance(got, str) else (got, None)
-
     base = {"/repos/o/r": {"default_branch": "main", "security_and_analysis": {
                 "secret_scanning": {"status": "enabled"},
                 "secret_scanning_push_protection": {"status": "enabled"}}},
             "/repos/o/r/actions/permissions/workflow": {
                 "default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
-            "/repos/o/r/vulnerability-alerts": "HTTP 204",
+            "/repos/o/r/vulnerability-alerts": 204,
             "/repos/o/r/code-scanning/analyses?per_page=1": [],
             "/repos/o/r/rules/branches/main": []}
-    routes = {**base, **routes}
-    with tempfile.TemporaryDirectory() as tmp, \
-            mock.patch.object(drill, "_get", fake_get), \
+    with tempfile.TemporaryDirectory() as tmp, _github_api({**base, **routes}), \
             mock.patch.object(drill, "origin_slug", lambda root: "o/r"), \
             mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t"}):
         root = pathlib.Path(tmp)
-        for name, text in (files or {}).items():
+        for name, text in {**_SECURITY_WORKFLOW, **(files or {})}.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text, encoding="utf-8")
         found = drill.github_controls(root)
@@ -732,6 +1184,48 @@ def test_drill_codeowners_that_does_not_gate():
     check("a valid, enforced CODEOWNERS is fine", sorted(got), [])
 
 
+def test_drill_dependabot_alerts_on_is_a_pass():
+    """GitHub answers 204 with an empty body when Dependabot alerts are on, and
+    _get parsed that body as JSON, so DRILL017 reported 'could NOT be verified'
+    on every repository that had them on. The old test mocked _get returning
+    "HTTP 204", which the real _get never returns, so it agreed with itself."""
+    good = {"/repos/o/r/branches/main/protection": _GOOD_PROTECTION}
+    check("alerts on (204, empty body) is a pass", _github_drill(good).get("DRILL017"), None)
+    got = _github_drill({**good, "/repos/o/r/vulnerability-alerts": 404})
+    check("alerts off (404) is reported", [f.severity for f in got.get("DRILL017", [])], ["medium"])
+    got = _github_drill({**good, "/repos/o/r/vulnerability-alerts": 500})
+    check("any other answer is unverified, not a pass",
+          ["could NOT be verified" in f.message for f in got.get("DRILL017", [])], [True])
+
+
+def test_drill_requires_the_security_job_not_any_check():
+    """DRILL014 passed as soon as any status check was required -- a lint job
+    would do -- while the README promises the security workflow itself is a
+    required check. The job that runs carabiner has to be one of them."""
+    lint_only = {**_GOOD_PROTECTION, "required_status_checks": {"contexts": ["lint"]}}
+    got = _github_drill({"/repos/o/r/branches/main/protection": lint_only})
+    check("another required check is not enough", sorted(got), ["DRILL014"])
+    check("and the finding names the job to require",
+          ["'carabiner'" in f.message for f in got.get("DRILL014", [])], [True])
+
+    matrix = {**_GOOD_PROTECTION, "required_status_checks": {
+        "checks": [{"context": "Security scan (ubuntu-latest)"}]}}
+    named = {".github/workflows/security.yml": (
+        "on: push\njobs:\n  scan:\n    name: Security scan\n"
+        "    strategy: {matrix: {os: [ubuntu-latest]}}\n    runs-on: ${{ matrix.os }}\n"
+        "    steps:\n      - uses: MaXiMo000/carabiner@v1\n")}
+    check("a required leg of the job's matrix counts, under its display name",
+          sorted(_github_drill({"/repos/o/r/branches/main/protection": matrix}, named)), [])
+
+    no_job = {".github/workflows/security.yml": (
+        "on: push\njobs:\n  lint:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - run: ruff check .\n")}
+    got = _github_drill({"/repos/o/r/branches/main/protection": lint_only}, no_job)
+    check("with no job running carabiner, the gate is unverified, not passed",
+          [(f.severity, "could NOT be verified" in f.message) for f in got.get("DRILL014", [])],
+          [("low", True)])
+
+
 def test_drill_secret_scanning_off():
     got = _github_drill({"/repos/o/r/branches/main/protection": _GOOD_PROTECTION,
                          "/repos/o/r": {"default_branch": "main", "security_and_analysis": {
@@ -778,7 +1272,7 @@ def test_accepted_debt_can_expire():
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         findings = scan(FIXTURES / "ci_unpinned_action")
-        baseline.save(root, findings, expires_days=30)
+        baseline.save(root, findings, EVERYTHING, expires_days=30)
         acc = baseline.load(root)
         check("an expiry date is recorded",
               all("expires" in e for e in acc.values()), True)
@@ -801,12 +1295,12 @@ def test_fixed_findings_are_noticed():
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         findings = scan(FIXTURES / "ci_unpinned_action")
-        baseline.save(root, findings)
+        baseline.save(root, findings, EVERYTHING)
         acc = baseline.load(root)
         check("nothing fixed while the findings remain",
-              baseline.fixed(findings, acc), [])
+              baseline.fixed(findings, acc, EVERYTHING), [])
         check("removing one is detected as fixed",
-              len(baseline.fixed(findings[:-1], acc)), 1)
+              len(baseline.fixed(findings[:-1], acc, EVERYTHING)), 1)
 
 
 def test_pr_summary_stays_short():
@@ -1147,13 +1641,13 @@ def test_env_key_words_are_matched_as_tokens_not_substrings():
     """strapi's LINEAR_CMS_STATUS_WAITING_ON_AUTHOR=<uuid> was reported as a
     critical credential because "AUTHOR" contains "AUTH". Substring matching on
     a key name finds words that are not there."""
-    from carabiner.engines.repo import _secretish_key
+    from carabiner.engines._credentials import secret_name
     for key in ("LINEAR_CMS_STATUS_WAITING_ON_AUTHOR", "SORT_KEY", "PRIMARY_KEY",
                 "CACHE_KEY", "AUTHORIZED_USERS", "SESSION_TIMEOUT"):
-        check(f"{key} is not secret-shaped", _secretish_key(key), False)
+        check(f"{key} is not secret-shaped", secret_name(key), False)
     for key in ("JWT_SECRET", "API_KEY", "DB_PASSWORD", "ACCESS_KEY_ID",
-                "GITHUB_TOKEN", "CLIENT_SECRET"):
-        check(f"{key} is secret-shaped", _secretish_key(key), True)
+                "GITHUB_TOKEN", "CLIENT_SECRET", "PRIVATE_KEY", "AUTH_TOKEN"):
+        check(f"{key} is secret-shaped", secret_name(key), True)
 
 
 def test_action_pinning_severity_is_shaped_by_ref_and_publisher():
@@ -1386,6 +1880,154 @@ def test_untrusted_trigger_family():
     check("cache on an untrusted trigger",
           "CI010" in scan("on: pull_request_target\n" + HEAD +
                           "      - uses: actions/cache@v4\n"), True)
+
+
+def _ci_findings(files: dict) -> list:
+    """(rule, severity, snippet) for every CI finding in a repo holding `files`."""
+    import tempfile
+    from carabiner.engines import ci as C
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+        return sorted((f.rule, f.severity, f.snippet) for f in C.run(root))
+
+
+_SHA_REF = "@" + "a" * 40
+_WF = "on: {on}\npermissions: {{contents: read}}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+
+
+def test_composite_actions_are_scanned():
+    """`carabiner fix` already pinned the steps of composite actions, but the
+    engine never read action.yml at all: an injection or a moving branch in a
+    composite action -- which runs inside every workflow that uses it -- was
+    invisible, and a repository holding only an action was not scanned."""
+    action = ("name: greet\ninputs:\n  who: {description: x}\n  flag: {description: y}\n"
+              "runs:\n  using: composite\n  steps:\n"
+              "    - uses: vendor/setup@main\n"
+              "    - uses: vendor/setup@main\n"
+              "    - run: echo \"${{ github.event.issue.title }}\"\n      shell: bash\n"
+              "    - run: echo \"${{ inputs.who }}\"\n      shell: bash\n"
+              "    - run: echo \"$WHO\"\n      shell: bash\n      env: {WHO: '${{ inputs.who }}'}\n")
+    want = [("CI002", "high", "github.event.issue.title"),
+            ("CI002", "low", "inputs.who"),
+            ("CI003", "medium", "vendor/setup@main")]
+    check("a root action.yml, with no workflows at all", _ci_findings({"action.yml": action}), want)
+    check("and one under .github/actions",
+          _ci_findings({".github/actions/greet/action.yaml": action}), want)
+    check("a docker action has no steps to read",
+          _ci_findings({"action.yml": "runs:\n  using: docker\n  image: Dockerfile\n"}), [])
+
+    import tempfile
+    from carabiner import fix
+    with tempfile.TemporaryDirectory() as tmp:
+        (pathlib.Path(tmp) / "action.yml").write_text(action, encoding="utf-8")
+        changes, _ = fix.plan(pathlib.Path(tmp), lambda repo, ref: "b" * 40)
+        check("and `carabiner fix` pins what CI003 reports there",
+              sorted({c["uses"] for c in changes}), ["vendor/setup@main"])
+
+
+def test_reusable_workflows_called_by_jobs_are_pinned():
+    """CI003 read the `uses:` of steps only. A job-level `uses:` runs a whole
+    workflow from another repository, and `@main` there changes tonight."""
+    def calling(uses):
+        return _ci_findings({".github/workflows/w.yml":
+                             f"on: push\npermissions: {{contents: read}}\njobs:\n  j:\n    uses: {uses}\n"})
+    check("a reusable workflow on a moving branch",
+          calling("other-org/repo/.github/workflows/build.yml@main"),
+          [("CI003", "medium", "other-org/repo/.github/workflows/build.yml@main")])
+    check("pinned to a commit is fine",
+          calling("other-org/repo/.github/workflows/build.yml" + _SHA_REF), [])
+    check("a local one cannot be pinned", calling("./.github/workflows/build.yml"), [])
+
+
+def test_injection_sources_the_first_version_missed():
+    """github-script's `script:` is JavaScript evaluated with the workflow's
+    token, and a workflow_run's head_branch is the branch name a fork chose.
+    `inputs.x` is how a workflow_dispatch input is spelled today."""
+    script = (_WF.format(on="issues") + f"      - uses: actions/github-script{_SHA_REF}\n"
+              "        with:\n          script: |\n"
+              "            core.info('${{ github.event.issue.title }}')\n")
+    check("github-script's script is an injection sink",
+          _ci_findings({".github/workflows/w.yml": script}),
+          [("CI002", "high", "github.event.issue.title")])
+    branch = _WF.format(on="workflow_run") + \
+        "      - run: git push origin \"${{ github.event.workflow_run.head_branch }}\"\n"
+    check("workflow_run.head_branch is attacker-chosen",
+          _ci_findings({".github/workflows/w.yml": branch}),
+          [("CI002", "high", "github.event.workflow_run.head_branch")])
+    dispatch = ("on:\n  workflow_dispatch:\n    inputs:\n"
+                "      kind: {type: choice, options: [a, b]}\n      note: {type: string}\n"
+                "permissions: {contents: read}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: ./release ${{ inputs.kind }} \"${{ inputs.note }}\"\n")
+    check("an `inputs.` dispatch input is read like github.event.inputs",
+          _ci_findings({".github/workflows/w.yml": dispatch}), [("CI002", "medium", "inputs.note")])
+
+
+def test_false_highs_found_by_the_pinned_benchmark():
+    """Both highs in a hand review of the 40-repository run were wrong.
+    discourse checks out `refs/heads/main` on pull_request_target -- its own
+    branch, in a step named 'Check out trusted scripts from main' -- and the
+    "head" in `refs/heads/` read as a pull request's head: three false highs.
+    spring-boot passes the commit message to startsWith(), and only the
+    boolean decides what reaches the shell."""
+    trusted = ("on: pull_request_target\npermissions: {contents: read}\njobs:\n  backport:\n"
+               "    runs-on: ubuntu-latest\n    steps:\n"
+               f"      - uses: actions/checkout{_SHA_REF}\n"
+               "        with:\n          ref: refs/heads/main\n"
+               "          token: ${{ secrets.GH_PUSH_TOKEN }}\n"
+               "      - run: ruby script/run.rb\n")
+    check("a branch of the base repository is trusted code",
+          _ci_findings({".github/workflows/w.yml": trusted}), [])
+    check("a pull request's merge commit is not",
+          [r for r, _s, _n in _ci_findings({".github/workflows/w.yml": trusted.replace(
+              "refs/heads/main", "${{ github.event.pull_request.merge_commit_sha }}")})],
+          ["CI001", "CI006", "CI008"])
+
+    def run(expr):
+        return _ci_findings({".github/workflows/w.yml": _WF.format(on="push") +
+                             f"      - run: ./gradlew ${{{{ {expr} }}}}\n"})
+    check("a context tested by startsWith() never reaches the shell",
+          run("!startsWith(github.event.head_commit.message, 'Next development version') "
+              "&& 'build' || ''"), [])
+    check("nor one that is only compared",
+          run("github.event.head_commit.message == 'release' && 'publish' || 'build'"), [])
+    check("but one that is the expression's value still does",
+          run("github.event.head_commit.message != '' && github.event.head_commit.message || 'x'"),
+          [("CI002", "high", "github.event.head_commit.message")])
+    check("and so does one format() puts into a string",
+          run("format('v{0}', github.event.issue.title)"),
+          [("CI002", "high", "github.event.issue.title")])
+
+
+def test_an_input_is_rated_by_who_supplies_it():
+    """A workflow_dispatch input is typed by someone who can already run the
+    workflow: medium, as before. A workflow_call or composite-action input is
+    whatever the caller passes -- a problem only if some caller passes text an
+    outsider wrote -- so it is listed at low and does not fail the build."""
+    def wf(trigger):
+        return _ci_findings({".github/workflows/w.yml":
+                             f"on:\n  {trigger}:\n    inputs:\n      note: {{type: string}}\n"
+                             "permissions: {contents: read}\njobs:\n  j:\n"
+                             "    runs-on: ubuntu-latest\n    steps:\n"
+                             "      - run: echo \"${{ inputs.note }}\"\n"})
+    check("dispatch", wf("workflow_dispatch"), [("CI002", "medium", "inputs.note")])
+    check("call", wf("workflow_call"), [("CI002", "low", "inputs.note")])
+
+
+def test_per_job_permissions_satisfy_ci004():
+    """CI004 fired whenever the top level had no `permissions:`, even when
+    every job set its own -- then no job inherits the repository default."""
+    def jobs(second):
+        return _ci_findings({".github/workflows/w.yml":
+            "on: push\njobs:\n"
+            "  a:\n    permissions: {contents: read}\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: make\n"
+            f"  b:\n{second}    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"})
+    check("every job scoped: nothing inherits", jobs("    permissions: {}\n"), [])
+    check("one job left to the default is still reported",
+          [r for r, _s, _n in jobs("")], ["CI004"])
 
 
 def test_secrets_inherit_only_matters_across_a_trust_boundary():
@@ -1802,6 +2444,85 @@ def test_help_text_is_not_bare():
     check("lists the commands with what they're for", "ratchet" in text, True)
 
 
+def _exit_code(argv):
+    """main()'s exit code, argparse's own exits included, with output swallowed."""
+    import contextlib, io
+    from carabiner import cli
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            return cli.main(argv)
+        except SystemExit as e:
+            return e.code
+
+
+def _json_of(argv):
+    """main()'s stdout parsed as JSON, or None if it is not JSON."""
+    import contextlib, io
+    from carabiner import cli
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        cli.main(argv)
+    try:
+        return json.loads(out.getvalue())
+    except ValueError:
+        return None
+
+
+def test_cli_has_a_version_and_real_subcommands():
+    """One flat parser took every flag for every command: `scan --expires 30`,
+    `lock --sarif x` and `--engine nope` all ran, and the flag did nothing --
+    an unknown engine name scanned nothing and reported a clean repo."""
+    import contextlib, io, tempfile
+    from carabiner import __version__, cli
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            cli.main(["--version"])
+        except SystemExit:
+            pass
+    check("--version prints the version", out.getvalue().strip(), f"carabiner {__version__}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for argv in (["scan", "--expires", "30"], ["lock", "--sarif", "x.sarif"],
+                     ["drill", "--diff"], ["debt", "--fail-on", "low"],
+                     ["scan", "--engine", "nope"], ["scan", "--fail-on", "severe"],
+                     ["lock", "--expires", "0"]):
+            check(f"`{' '.join(argv)}` is refused", _exit_code([*argv, "--root", tmp]), 2)
+        check("and nothing was written while refusing",
+              (pathlib.Path(tmp) / baseline.BASELINE_PATH).exists(), False)
+
+
+def test_every_command_that_reports_can_report_json():
+    """--json was accepted by drill, debt and lock and ignored: they printed
+    their human text, which a script then failed to parse. scan's own JSON
+    broke too as soon as --sarif added a 'wrote ...' line in front of it."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _dep, _hist = _adopted_repo(tmp)
+        lock = _json_of(["lock", "--root", str(root), "--json"]) or {}
+        check("lock says what it accepted and what it kept",
+              (lock.get("accepted"), lock.get("kept")),
+              (len(baseline.load(root)), ["deps", "secrets"]))
+        debt = _json_of(["debt", "--root", str(root), "--json"]) or {}
+        check("debt lists every accepted entry",
+              sorted(e["fingerprint"] for e in debt.get("accepted", [])), sorted(baseline.load(root)))
+        drill = _json_of(["drill", "--root", str(root), "--offline", "--json"]) or {}
+        check("drill lists its findings",
+              "DRILL010" in [f["rule"] for f in drill.get("findings", [])], True)
+        scan = _json_of(["scan", "--root", str(root), "--json",
+                         "--sarif", str(pathlib.Path(tmp) / "c.sarif")]) or {}
+        check("scan's JSON stays parseable next to --sarif", scan.get("new"), [])
+
+
+def test_published_pre_commit_hook_scans_only_the_diff():
+    """The published hook scanned the whole tree on every commit. A pre-commit
+    hook that costs seconds gets uninstalled; --diff reads what the commit
+    touches."""
+    import yaml
+    root = pathlib.Path(__file__).resolve().parents[1]
+    hooks = yaml.safe_load((root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
+    check("the published hook passes --diff", [h["entry"] for h in hooks], ["carabiner scan --diff"])
+
+
 def test_finding_schema_is_valid_and_matches_a_real_finding():
     """schema/finding.schema.json is the published, versioned contract for
     --json output -- the same kind of composition invariant's `receipt` check
@@ -1873,7 +2594,7 @@ def main():
     # A floor, not a target. Three separate edits in one session silently
     # deleted whole blocks of tests by replacing a range that spanned them;
     # each time the suite went green with fewer tests and said nothing.
-    FLOOR = 83
+    FLOOR = 104
     if len(tests) < FLOOR:
         raise SystemExit(f"test suite shrank: {len(tests)} < {FLOOR}. "
                          "An edit probably deleted tests -- check git diff.")

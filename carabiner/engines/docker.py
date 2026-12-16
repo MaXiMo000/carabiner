@@ -14,6 +14,7 @@ import pathlib
 import re
 
 from . import _tool
+from ._credentials import placeholder, secret_name
 from ..finding import Finding
 
 MAX_DEPTH = 3
@@ -22,14 +23,6 @@ MAX_DEPTH = 3
 SKIP_DIRS = _tool.SKIP_DIRS | {"testdata", "fixtures"}
 
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}", re.I)
-# Secret-shaped build args and env vars, matched as whole tokens: "AUTHOR"
-# contains "AUTH", and that mistake has already been made once in this codebase.
-_SECRET_TOKENS = {"SECRET", "TOKEN", "PASSWORD", "PASSWD", "PWD", "APIKEY",
-                  "CREDENTIAL", "CREDENTIALS", "PRIVATEKEY"}
-_SECRET_PAIRS = (("API", "KEY"), ("ACCESS", "KEY"), ("SECRET", "KEY"),
-                 ("PRIVATE", "KEY"), ("AUTH", "TOKEN"))
-_PLACEHOLDER = ("change", "your", "xxx", "todo", "replace", "placeholder",
-                "example", "dummy", "tobemodified", "<", "${", "$(")
 # curl | sh: the remote script is fetched and executed unverified, at build time.
 _PIPE_TO_SHELL = re.compile(
     r"(curl|wget)\b[^|&;]*\|\s*(sudo\s+)?(ba|z|d)?sh\b", re.I)
@@ -42,12 +35,6 @@ _COPY_ALL = re.compile(r"^(COPY|ADD)\s+(--[\w=.-]+\s+)*\.\/?\s+\.?\/?\s*$", re.I
 _TLS_OFF = re.compile(
     r"(--insecure\b|--no-check-certificate\b|-k\s|GIT_SSL_NO_VERIFY|"
     r"NODE_TLS_REJECT_UNAUTHORIZED\s*=?\s*['\"]?0)", re.I)
-
-
-def _secretish(name: str) -> bool:
-    toks = [t for t in re.split(r"[^A-Za-z0-9]+", name.upper()) if t]
-    return (any(t in _SECRET_TOKENS for t in toks)
-            or any(a in toks and b in toks for a, b in _SECRET_PAIRS))
 
 
 def _dockerfiles(root: pathlib.Path) -> list[pathlib.Path]:
@@ -161,8 +148,7 @@ def run(root: pathlib.Path, full: bool = False,
             elif verb in ("ARG", "ENV"):
                 for pair in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\S+)", rest):
                     key, val = pair.group(1), pair.group(2).strip("\"'")
-                    if _secretish(key) and val and not any(
-                            p in val.lower() for p in _PLACEHOLDER):
+                    if secret_name(key) and val and not placeholder(val):
                         out.append(Finding(
                             "docker", "DOCK003", "high", rel, line=lineno,
                             message=f"`{verb} {key}` carries a value that looks "
@@ -173,15 +159,15 @@ def run(root: pathlib.Path, full: bool = False,
                                 "mount (--mount=type=secret), never ARG or ENV",
                             snippet=f"{verb} {key}=..."))
             elif verb == "RUN":
-                if _PIPE_TO_SHELL.search(rest):
+                if pipe := _PIPE_TO_SHELL.search(rest):
                     out.append(Finding(
                         "docker", "DOCK004", "medium", rel, line=lineno,
                         message="a remote script is piped straight into a shell "
                                 "-- whatever that URL serves at build time runs "
                                 "with full rights inside your image",
                         fix="download to a file, verify a checksum, then execute",
-                        snippet=_PIPE_TO_SHELL.search(rest).group(0)[:60]))
-                if _TLS_OFF.search(rest):
+                        snippet=pipe.group(0)[:60]))
+                if tls := _TLS_OFF.search(rest):
                     out.append(Finding(
                         "docker", "DOCK005", "high", rel, line=lineno,
                         message="certificate verification is disabled during the "
@@ -189,7 +175,7 @@ def run(root: pathlib.Path, full: bool = False,
                                 "what you install",
                         fix="fix the trust store instead; a build that needs "
                             "--insecure is installing something unverified",
-                        snippet=_TLS_OFF.search(rest).group(0)[:40]))
+                        snippet=tls.group(0)[:40]))
 
         # Only the final stage ships. Earlier build stages running as root is
         # normal and flagging them would be noise.

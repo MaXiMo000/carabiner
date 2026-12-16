@@ -10,7 +10,7 @@ repos:
     hooks:
       - id: carabiner
         name: carabiner
-        entry: python3 -m carabiner.cli scan
+        entry: python3 -m carabiner.cli scan --diff
         language: system
         pass_filenames: false
         always_run: true

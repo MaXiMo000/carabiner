@@ -12,9 +12,11 @@ remediation, which is why those are reported one severity higher.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 import shutil
+import subprocess
 import tempfile
 
 from . import _tool
@@ -43,7 +45,20 @@ def missing(root: pathlib.Path) -> str | None:
     return None if _bin() else INSTALL
 
 
-def _parse(payload: list[dict], in_history: bool) -> list[Finding]:
+def _relative(path: str, root: pathlib.Path) -> str:
+    """gitleaks names a working-tree file by the path it was told to scan, and
+    that is absolute here. Kept that way, one file has a different path -- so a
+    different fingerprint, and no baseline entry -- on every machine, no
+    `ignore:` glob matches it, and a repository cloned under a directory
+    called `tests` reads every secret as a fixture. History paths come from
+    git and are already relative."""
+    try:
+        return pathlib.Path(path).relative_to(root).as_posix()
+    except ValueError:
+        return path
+
+
+def _parse(payload: list[dict], in_history: bool, root: pathlib.Path) -> list[Finding]:
     """Split out from the subprocess call so it is testable without the binary.
 
     Fields are read defensively: gitleaks' JSON schema has moved between
@@ -55,7 +70,7 @@ def _parse(payload: list[dict], in_history: bool) -> list[Finding]:
         if not isinstance(item, dict):
             continue
         rule = str(item.get("RuleID") or item.get("Rule") or "unknown")
-        path = str(item.get("File") or item.get("file") or "?")
+        path = _relative(str(item.get("File") or item.get("file") or "?"), root)
         line = item.get("StartLine") or item.get("startLine")
         commit = str(item.get("Commit") or "")[:8]
         out.append(Finding(
@@ -122,15 +137,23 @@ def _scan(binary: str, root: pathlib.Path, history: bool) -> list[Finding]:
             # History scanning needs none of this: git objects were committed,
             # so a .gitignore'd directory cannot appear there to begin with.
             cmd += ["--config", str(_skip_config(tmp))]
-        _, err = _tool.invoke(cmd, ok_codes=(0, _LEAKS_FOUND))
-        if err:
-            return [_err(err)]
-        if not report.exists():
-            return []
-        try:
-            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"), history)
-        except (json.JSONDecodeError, ValueError) as e:
-            return [_err(f"unparseable report: {e}")]
+        return _run_report(cmd, report, history, root)
+
+
+def _run_report(cmd: list[str], report: pathlib.Path, history: bool,
+                root: pathlib.Path) -> list[Finding]:
+    """Run gitleaks and read its JSON report: a failure or an unreadable
+    report is a finding, never an empty result."""
+    _, err = _tool.invoke(cmd, ok_codes=(0, _LEAKS_FOUND))
+    if err:
+        return [_err(err)]
+    if not report.exists():
+        return []
+    try:
+        return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"),
+                      history, root)
+    except (json.JSONDecodeError, ValueError) as e:
+        return [_err(f"unparseable report: {e}")]
 
 
 def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
@@ -142,15 +165,52 @@ def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
         cmd = [binary, "git", "--staged", str(root), "--no-banner", "--redact",
                "--exit-code", str(_LEAKS_FOUND),
                "--report-format", "json", "--report-path", str(report)]
-        _, err = _tool.invoke(cmd, ok_codes=(0, _LEAKS_FOUND))
-        if err:
-            return [_err(err)]
-        if not report.exists():
-            return []
-        try:
-            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"), False)
-        except (json.JSONDecodeError, ValueError) as e:
-            return [_err(f"unparseable report: {e}")]
+        return _run_report(cmd, report, False, root)
+
+
+def _merge_history(tree: list[Finding], history: list[Finding]) -> list[Finding]:
+    """One credential, one problem, however many views of it there are.
+
+    History repeats collapse: every commit that touched a line holding the
+    secret reports it again, and editing around an accepted key must not make
+    it new. Working-tree repeats stay, because those are separate places in
+    the files -- with --redact, two different keys of the same shape in one
+    file look identical, and only the count tells them apart.
+
+    Severity is load-bearing, not cosmetic. A secret in the tree that is also
+    in history takes the history version: only that one carries the right
+    remediation -- rotate and purge, not just delete.
+    """
+    once: dict[str, Finding] = {}
+    for f in history:
+        once.setdefault(f.base_fingerprint, f)
+    out = [dataclasses.replace(once[f.base_fingerprint], line=f.line)
+           if f.base_fingerprint in once else f for f in tree]
+    seen = {f.base_fingerprint for f in tree}
+    return out + [f for fp, f in once.items() if fp not in seen]
+
+
+def _has_history(root: pathlib.Path) -> bool:
+    return (root / ".git").exists()
+
+
+def _shallow(root: pathlib.Path) -> bool:
+    """Asked of git, not read from .git/shallow: in a worktree .git is a file.
+    Any answer but a plain no counts as shallow."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=root,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return r.stdout.strip() != "false"
+
+
+def complete(root: pathlib.Path, full: bool, changed: set[str] | None) -> bool:
+    """Only a full scan of a whole clone sees every secret it could report:
+    without --all no history is read, --diff reads only staged lines, and a
+    shallow clone holds only the newest commits."""
+    return full and changed is None and _has_history(root) and not _shallow(root)
 
 
 def run(root: pathlib.Path, full: bool = False,
@@ -169,9 +229,6 @@ def run(root: pathlib.Path, full: bool = False,
         # made --diff slower than a full scan in the first implementation.
         return _scan_staged(binary, root)
     findings = _scan(binary, root, history=False)
-    if full and (root / ".git").exists():
-        findings += _scan(binary, root, history=True)
-    if changed is not None:
-        findings = [f for f in findings
-                    if f.path in changed or f.rule == "ENGINE-ERROR"]
+    if full and _has_history(root):
+        findings = _merge_history(findings, _scan(binary, root, history=True))
     return findings

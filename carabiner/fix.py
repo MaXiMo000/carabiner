@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .engines._github import _SHA, _own_slug, _repo_of
+from .engines._github import _SHA, WORKFLOWS, _own_slug, _repo_of, action_files
 
 # `uses: owner/repo[/path]@ref`, optionally quoted, optionally commented.
 _USES = re.compile(
@@ -33,10 +33,8 @@ _USES = re.compile(
 
 
 def _files(root: pathlib.Path) -> list[pathlib.Path]:
-    gh = root / ".github"
-    found = sorted((gh / "workflows").glob("*.y*ml"))
-    found += sorted(p for p in (gh / "actions").rglob("action.y*ml")) if (gh / "actions").is_dir() else []
-    return found
+    """The files the ci engine reads action references from."""
+    return sorted((root / WORKFLOWS).glob("*.y*ml")) + action_files(root)
 
 
 def _api_sha(repo: str, ref: str) -> str | None:

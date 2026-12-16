@@ -8,6 +8,8 @@ diff. See tests/test_carabiner.py::test_redaction_is_structural.
 
 from __future__ import annotations
 
+import collections
+import dataclasses
 import hashlib
 import re
 from dataclasses import dataclass
@@ -22,6 +24,12 @@ SEVERITIES = ("info", "low", "medium", "high", "critical")
 # model for what that composition looks like) once it is versioned rather
 # than implied by whatever as_dict() happens to return today.
 SCHEMA_VERSION = 1
+
+
+# Rules that report a check that did not happen, not a problem found: a
+# scanner that failed, or a file that could not be parsed. Never debt to
+# accept -- accepted, the broken check would stay quiet for good.
+NOT_CHECKED = frozenset({"ENGINE-ERROR", "CI000", "GL000"})
 
 
 def rank(severity: str) -> int:
@@ -84,6 +92,9 @@ class Finding:
     snippet: str = ""
     # Reported for humans, deliberately NOT part of the fingerprint.
     line: int | None = None
+    # Which repeat of an otherwise identical finding this is, in the order
+    # the engine reported them. Set by number(); 0 for the first.
+    occurrence: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "snippet", redact(self.snippet))
@@ -98,7 +109,7 @@ class Finding:
             raise ValueError(f"unknown severity {self.severity!r}")
 
     @property
-    def fingerprint(self) -> str:
+    def base_fingerprint(self) -> str:
         """Stable across reformatting, line shifts and whitespace changes.
 
         Line number is excluded on purpose. A baseline keyed on line numbers
@@ -110,11 +121,41 @@ class Finding:
         raw = "|".join((self.engine, self.rule, self.path, norm))
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
+    @property
+    def fingerprint(self) -> str:
+        """base_fingerprint, counted. The same injection in a second job, or a
+        second key of the same shape in one file, is a second finding: repeat N
+        hashes to its own fingerprint, so a baseline holding two of them fails
+        on a third. The first keeps the plain hash, the one baselines written
+        before repeats were counted hold."""
+        base = self.base_fingerprint
+        if not self.occurrence:
+            return base
+        return hashlib.sha256(f"{base}#{self.occurrence}".encode()).hexdigest()[:16]
+
     def as_dict(self) -> dict:
         return {
             "schema_version": SCHEMA_VERSION,
             "fingerprint": self.fingerprint, "engine": self.engine,
             "rule": self.rule, "severity": self.severity, "path": self.path,
             "line": self.line, "message": self.message, "fix": self.fix,
-            "snippet": self.snippet,
+            "snippet": self.snippet, "occurrence": self.occurrence,
         }
+
+
+def number(findings: list[Finding]) -> list[Finding]:
+    """Count repeats in the order they were reported: the second finding with
+    the same base fingerprint becomes occurrence 1, and so on.
+
+    Engines collapse what is one problem reported twice before this runs -- a
+    secret in the working tree and in history, two advisory ids for one CVE,
+    one unpinned action used in ten steps -- so whatever is still identical
+    here is a separate place in the code, and each one counts.
+    """
+    seen: collections.Counter[str] = collections.Counter()
+    out = []
+    for f in findings:
+        n = seen[f.base_fingerprint]
+        seen[f.base_fingerprint] += 1
+        out.append(dataclasses.replace(f, occurrence=n) if n else f)
+    return out

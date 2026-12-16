@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
+from typing import Any
 
 from .finding import Finding
 
@@ -124,7 +125,7 @@ def origin_slug(root: pathlib.Path) -> str | None:
     return m.group(1) if m else None
 
 
-def _get(path: str, token: str):
+def _get(path: str, token: str) -> tuple[Any, str | None]:
     """-> (payload, error). Never raises; an unreachable API is 'unverified'."""
     req = urllib.request.Request(  # noqa: S310 - fixed https API
         f"{API}{path}",
@@ -133,7 +134,10 @@ def _get(path: str, token: str):
                  "User-Agent": "carabiner"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:  # noqa: S310
-            return json.loads(resp.read().decode()), None
+            # 204 No Content is how some endpoints say yes -- Dependabot
+            # alerts among them. An empty body is an answer, not bad JSON.
+            body = resp.read().decode()
+            return (json.loads(body) if body.strip() else {}), None
     except urllib.error.HTTPError as e:
         return None, f"HTTP {e.code}"
     except (urllib.error.URLError, OSError, ValueError) as e:
@@ -202,14 +206,15 @@ def github_controls(root: pathlib.Path) -> list[Finding]:
             "approve pull requests'", snippet="can_approve_pull_request_reviews: true"))
 
     # DRILL017 -- Dependabot alerts: the cheapest control there is, and one
-    # people believe is on because the config file exists.
-    alerts, err = _get(f"/repos/{slug}/vulnerability-alerts", token)
+    # people believe is on because the config file exists. GitHub answers
+    # 204 when they are on and 404 when they are off.
+    _alerts, err = _get(f"/repos/{slug}/vulnerability-alerts", token)
     if err == "HTTP 404":
         out.append(_finding(
             "DRILL017", "medium", "Dependabot vulnerability alerts are disabled",
             "Settings -> Code security -> enable Dependabot alerts; a "
             "dependabot.yml in the repo does not switch them on"))
-    elif err and err != "HTTP 204":
+    elif err:
         out.append(_unverified("DRILL017", "Dependabot alerts", err))
 
     # DRILL018 -- a SARIF upload that fails is a Security tab that stays empty
@@ -255,6 +260,8 @@ def github_controls(root: pathlib.Path) -> list[Finding]:
         return out
 
     where = f"'{branch}' ({policy['source']})"
+    from .engines._github import security_jobs
+    jobs = security_jobs(root)
     if not policy["checks"]:
         out.append(_finding(
             "DRILL014", "high",
@@ -262,6 +269,20 @@ def github_controls(root: pathlib.Path) -> list[Finding]:
             "fails, and the PR merges anyway",
             "mark the security job a required check; a workflow that cannot "
             "block a merge is a notification, not a gate"))
+    elif not jobs:
+        out.append(_unverified(
+            "DRILL014", "the required security check",
+            "no workflow job runs carabiner, so which required check is the "
+            "security gate is unknown"))
+    elif not any(_required(job, policy["checks"]) for job in jobs):
+        names = ", ".join(f"'{j}'" for j in sorted(jobs))
+        out.append(_finding(
+            "DRILL014", "high",
+            f"{where} requires status checks, but not the job that runs "
+            f"carabiner ({names}) -- it can fail and the PR merges anyway",
+            "add that job to the required status checks; a security job that "
+            "cannot block a merge is a notification, not a gate",
+            snippet="required: " + ", ".join(policy["checks"][:5])))
     if not policy["requires_pr"]:
         out.append(_finding(
             "DRILL019", "high",
@@ -312,6 +333,16 @@ def github_controls(root: pathlib.Path) -> list[Finding]:
                 "review -- the owners are notified, never required",
                 "enable 'Require review from Code Owners'"))
     return out
+
+
+def _required(job: str, checks: list[str]) -> bool:
+    """Is one of these required checks this job's? GitHub names a job's check
+    after it, adds ` (os, version)` for each leg of a matrix and ` / inner` for
+    the jobs of a workflow it calls. An expression in the name stands for
+    whatever text it rendered to."""
+    name = ".+".join(re.escape(part) for part in re.split(r"\$\{\{.*?\}\}", job))
+    pattern = re.compile(rf"{name}(?: \(.*\)| / .*)?", re.S)
+    return any(pattern.fullmatch(c) for c in checks)
 
 
 def branch_policy(prot: dict | None, rules: list) -> dict | None:

@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 
 import yaml
 
 from . import _tool
+from ._credentials import placeholder, secret_name
 from ..finding import Finding
 
 MAX_DEPTH = 4
@@ -23,13 +25,6 @@ SKIP_DIRS = _tool.SKIP_DIRS
 # Workload kinds carry a pod template; the checks below live inside it.
 WORKLOADS = {"Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob",
              "ReplicaSet", "ReplicationController"}
-SECRET_TOKENS = {"SECRET", "TOKEN", "PASSWORD", "PASSWD", "PWD", "APIKEY",
-                 "CREDENTIAL", "CREDENTIALS"}
-SECRET_PAIRS = (("API", "KEY"), ("ACCESS", "KEY"), ("SECRET", "KEY"),
-                ("PRIVATE", "KEY"), ("AUTH", "TOKEN"))
-PLACEHOLDERS = ("change", "your", "xxx", "todo", "replace", "placeholder",
-                "example", "dummy", "tobemodified", "<", "${", "{{")
-
 # Keys that *name or locate* a secret rather than hold one. airflow's
 # SECRET_NAME carries the name of a Kubernetes Secret; etcd's
 # INITIAL_CLUSTER_TOKEN is a cluster identifier. Both matched on the word alone.
@@ -84,19 +79,15 @@ def _pod_spec(doc: dict) -> dict | None:
 
 
 def _secretish(name: str) -> bool:
-    import re
-    toks = [t for t in re.split(r"[^A-Za-z0-9]+", name.upper()) if t]
-    if not toks or toks[-1] in REFERENCE_SUFFIXES:
-        return False
-    return (any(t in SECRET_TOKENS for t in toks)
-            or any(a in toks and b in toks for a, b in SECRET_PAIRS))
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", name.upper()) if t]
+    return bool(tokens) and tokens[-1] not in REFERENCE_SUFFIXES and secret_name(name)
 
 
 def _looks_like_a_credential(value: str) -> bool:
     """Both of this rule's first two findings were real values that were not
     credentials. A name is low-entropy by design; a secret is not."""
     return (len(value) >= MIN_LENGTH and _entropy(value) >= MIN_ENTROPY
-            and not any(p in value.lower() for p in PLACEHOLDERS))
+            and not placeholder(value))
 
 
 def available(root: pathlib.Path) -> bool:

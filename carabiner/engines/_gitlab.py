@@ -76,7 +76,7 @@ def run(root: pathlib.Path) -> list[Finding]:
         return [Finding("ci", "GL000", "low", rel,
                         "GitLab CI config is not parseable YAML",
                         fix="fix the syntax; carabiner skipped this file",
-                        snippet=str(e)[:120])]
+                        snippet=str(getattr(e, "problem", None) or e)[:120])]
     if not isinstance(doc, dict):
         return []
 

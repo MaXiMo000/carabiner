@@ -18,8 +18,10 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.13"
-      - run: pip install ruff==0.16.8
+      - run: pip install ruff==0.16.8 pyright==1.1.414 PyYAML
       - run: ruff check .
+      # Types are checked, not hoped for: basic mode over the package.
+      - run: pyright
 
   test:
     # Windows was listed as untested for long enough. It is the platform where
@@ -39,7 +41,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install PyYAML
+      # jsonschema runs the schema tests, which skip themselves without it.
+      - run: pip install PyYAML jsonschema "coverage[toml]"
       # The wrapped scanners ship Linux binaries. Their integration tests skip
       # themselves when the binary is absent, so Windows exercises everything
       # else rather than pretending to cover them.
@@ -57,8 +60,12 @@ jobs:
             https://github.com/google/osv-scanner/releases/download/v2.5.1/osv-scanner_linux_amd64
           chmod +x /usr/local/bin/osv-scanner
           osv-scanner --version
-      - name: Fixture suite
-        run: python tests/test_carabiner.py
+      - name: Fixture suite, with branch coverage
+        # bash on every OS: pwsh would let a failing first line pass the step.
+        shell: bash
+        run: |
+          coverage run tests/test_carabiner.py
+          coverage report
 
   dogfood:
     # The claim on the README has to hold on every commit: carabiner finds

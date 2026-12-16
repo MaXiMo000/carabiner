@@ -20,7 +20,7 @@ import pathlib
 import shutil
 
 from . import _tool
-from ..finding import Finding
+from ..finding import Finding, rank
 
 # osv-scanner queries the OSV database, so this engine cannot run under
 # --offline. Declared here rather than listed in the CLI, where it would
@@ -118,8 +118,8 @@ def _severity(vuln: dict, group_max: str | None) -> str:
         return _OSV_SEVERITY[named]
     # CVSS base score -> the usual buckets.
     try:
-        score = float(group_max)
-    except (TypeError, ValueError):
+        score = float(str(group_max))  # None and "" both fail here, as they should
+    except ValueError:
         # A known advisory with no score attached is not "low". Unknown is not
         # the same as harmless, and defaulting down is how real CVEs get muted.
         return "high"
@@ -130,6 +130,18 @@ def _severity(vuln: dict, group_max: str | None) -> str:
     if score >= 4.0:
         return "medium"
     return "low"
+
+
+def _worst_per_advisory(findings: list[Finding]) -> list[Finding]:
+    """One finding per advisory and package. Two database ids for one CVE --
+    a GHSA and a PYSEC entry -- canonicalise to the same rule, and are one
+    problem, not a repeat. Where they disagree on severity, believe the worse."""
+    best: dict[str, Finding] = {}
+    for f in findings:
+        prior = best.get(f.fingerprint)
+        if prior is None or rank(f.severity) > rank(prior.severity):
+            best[f.fingerprint] = f
+    return list(best.values())
 
 
 def _parse(payload: dict, root: pathlib.Path) -> list[Finding]:
@@ -160,7 +172,7 @@ def _parse(payload: dict, root: pathlib.Path) -> list[Finding]:
                 if not isinstance(vuln, dict):
                     continue
                 raw_id = vuln.get("id") or "UNKNOWN"
-                vid = canonical_id(raw_id, vuln.get("aliases"))
+                vid = canonical_id(raw_id, vuln.get("aliases") or [])
                 out.append(Finding(
                     engine="deps", rule=f"DEP-{vid}",
                     severity=_severity(vuln, worst.get(raw_id)), path=src,
@@ -171,7 +183,7 @@ def _parse(payload: dict, root: pathlib.Path) -> list[Finding]:
                     # The dedup key. Identical across any scanner reporting the
                     # same advisory for the same package.
                     snippet=f"{name}@{version}"))
-    return out
+    return _worst_per_advisory(out)
 
 
 def run(root: pathlib.Path, full: bool = False,

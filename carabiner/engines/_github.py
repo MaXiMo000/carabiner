@@ -1,4 +1,5 @@
-"""GitHub Actions workflow security. Native -- this is our own code.
+"""GitHub Actions security: workflows and composite actions. Native -- this
+is our own code.
 
 Workflows are the most commonly exploited and least commonly scanned part of a
 modern repo, and they are plain YAML, so there is no excuse for wrapping
@@ -8,6 +9,8 @@ strictly better on some check, delete that check and wrap it.
 
 from __future__ import annotations
 
+import functools
+import json
 import os
 import pathlib
 import re
@@ -15,7 +18,7 @@ import re
 import yaml
 
 from .. import drill
-from ..finding import Finding
+from ..finding import Finding, rank
 
 WORKFLOWS = ".github/workflows"
 
@@ -30,9 +33,6 @@ FIRST_PARTY_OWNERS = {"actions", "github"}
 # main/master/develop missed `stable`, `nightly`, `cargo-hack` and `wasm-pack`
 # in tokio alone -- all branches of the actions they reference, all moving.
 _VERSION_TAG = re.compile(r"^v?\d+(\.\d+)*$", re.I)
-
-
-_UNRESOLVED = "\x00unresolved"
 
 
 def _repo_of(uses: str) -> str:
@@ -121,14 +121,37 @@ _ANON = (
     "github.event.head_commit.message", "github.event.head_commit.author.name",
     "github.event.head_commit.author.email",
     "github.event.pages", "github.head_ref",
+    # A workflow_run carries the triggering run's branch and commit, which a
+    # fork's pull request chooses.
+    "github.event.workflow_run.head_branch", "github.event.workflow_run.display_title",
+    "github.event.workflow_run.head_commit.message",
+    "github.event.workflow_run.head_commit.author.name",
+    "github.event.workflow_run.head_commit.author.email",
+    "github.event.workflow_run.head_repository.description",
 )
-# Free-form, but only from someone who can already trigger the workflow. Real,
-# and a lower bar to reach than the list above -- reported one level down.
-_DISPATCH = "github.event.inputs."
 
 _INJECTABLE = re.compile(
     "|".join(re.escape(x) for x in _ANON).replace(r"\.", r"\s*\.\s*"), re.I)
-_INJECTABLE_DISPATCH = re.compile(re.escape(_DISPATCH), re.I)
+
+# Only what an expression can emit is interpolated. A context tested by
+# startsWith() or compared with == decides a boolean and never reaches the
+# command line: spring-boot runs `${{ !startsWith(github.event.head_commit.message,
+# 'Next development version') && 'build' || '' }}`, which emits 'build' or
+# nothing. Outside ${{ }} nothing is interpolated at all.
+_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+_TESTED = re.compile(r"\b(?:startsWith|endsWith|contains)\s*\([^()]*\)", re.I)
+_COMPARED = re.compile(r"[\w.\[\]*'\"-]+\s*(?:==|!=|<=|>=|<|>)\s*[\w.\[\]*'\"-]+")
+
+
+def _emitted(text: str) -> str:
+    """The parts of `text`'s expressions whose value can be interpolated."""
+    return " ".join(_COMPARED.sub(" ", _TESTED.sub(" ", e)) for e in _EXPRESSION.findall(text))
+
+
+# Free-form, but only from someone who can already trigger or call the
+# workflow, or call the action -- reported lower than the list above.
+# `inputs.x` is today's spelling of `github.event.inputs.x`.
+_INPUT = re.compile(r"(?:github\.event\.|(?<![\w.]))inputs\.([A-Za-z0-9_-]+)", re.I)
 
 # GitHub rejects a dispatch whose value is not one of a `choice` input's
 # options, and boolean/number/environment inputs cannot carry shell either.
@@ -137,17 +160,44 @@ _INJECTABLE_DISPATCH = re.compile(re.escape(_DISPATCH), re.I)
 _CONSTRAINED_INPUTS = {"choice", "boolean", "number", "environment"}
 
 
-def _free_text_input(doc: dict, name: str) -> bool:
+def _input_severity(doc: dict, name: str) -> str | None:
+    """How much an interpolated input is worth reporting, or None when its
+    type cannot carry text.
+
+    A workflow_dispatch input is typed by whoever runs the workflow, someone
+    who can already trigger it: medium. A workflow_call input is whatever the
+    calling workflow passes, and matters only if a caller passes text an
+    outsider wrote: low, listed but not failing the build. An input declared
+    nowhere could come from anywhere, and unknown is not safe: medium.
+    """
     raw = doc.get("on", doc.get(True))
-    dispatch = raw.get("workflow_dispatch") if isinstance(raw, dict) else None
-    inputs = (dispatch or {}).get("inputs") if isinstance(dispatch, dict) else None
-    spec = (inputs or {}).get(name) if isinstance(inputs, dict) else None
-    # Undeclared, or declared without a constraining type: free text.
-    return not (isinstance(spec, dict) and str(spec.get("type", "")).lower() in _CONSTRAINED_INPUTS)
+    levels = []
+    for event, level in (("workflow_dispatch", "medium"), ("workflow_call", "low")):
+        trigger = raw.get(event) if isinstance(raw, dict) else None
+        inputs = trigger.get("inputs") if isinstance(trigger, dict) else None
+        if not isinstance(inputs, dict) or name not in inputs:
+            continue
+        spec = inputs[name]
+        free = not (isinstance(spec, dict)
+                    and str(spec.get("type", "")).lower() in _CONSTRAINED_INPUTS)
+        levels.append(level if free else None)
+    if not levels:
+        return "medium"
+    found = [lvl for lvl in levels if lvl]
+    return max(found, key=rank) if found else None
+
+
+def action_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """Action metadata in this repository: the root action.yml that publishes
+    one, and the local actions under .github/actions. A composite action's
+    steps run inside every workflow that uses it."""
+    found = [p for p in (root / "action.yml", root / "action.yaml") if p.is_file()]
+    actions = root / ".github" / "actions"
+    return found + (sorted(actions.rglob("action.y*ml")) if actions.is_dir() else [])
 
 
 def available(root: pathlib.Path) -> bool:
-    return (root / WORKFLOWS).is_dir()
+    return (root / WORKFLOWS).is_dir() or bool(action_files(root))
 
 
 def _triggers(doc: dict) -> set[str]:
@@ -171,17 +221,54 @@ _OUTSIDER_EVENTS = {"pull_request", "pull_request_target", "pull_request_review"
                     "discussion", "discussion_comment", "fork", "watch"}
 
 
-def _workflow_triggers(root: pathlib.Path) -> dict[str, set[str]]:
-    """{workflow name: its triggers} for every workflow in the repository."""
-    found = {}
-    for wf in (root / WORKFLOWS).glob("*.y*ml"):
+def _workflows(root: pathlib.Path):
+    """(path, parsed document, or the YAMLError) for every workflow file."""
+    for wf in sorted((root / WORKFLOWS).glob("*.y*ml")):
         try:
-            doc = yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
-        except yaml.YAMLError:
-            continue
+            yield wf, yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
+        except yaml.YAMLError as e:
+            yield wf, e
+
+
+def _jobs(doc) -> dict:
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    return jobs if isinstance(jobs, dict) else {}
+
+
+def _workflow_triggers(root: pathlib.Path) -> dict[str, set[str]]:
+    """{workflow name: its triggers} for every workflow in the repository.
+    GitHub names a workflow without `name:` by its path, and two workflows
+    can share a name: a workflow_run follows all of them."""
+    found: dict[str, set[str]] = {}
+    for wf, doc in _workflows(root):
         if isinstance(doc, dict):
-            found[str(doc.get("name") or wf.name)] = _triggers(doc)
+            name = str(doc.get("name") or wf.relative_to(root).as_posix())
+            found.setdefault(name, set()).update(_triggers(doc))
     return found
+
+
+# A step that runs carabiner: its Action, its CLI, or its container image.
+_RUNS_CARABINER = re.compile(r"/carabiner@|\bcarabiner(?:\.cli|:[\w.-]+)?\s+scan\b", re.I)
+
+
+def security_jobs(root: pathlib.Path) -> set[str]:
+    """Check names of the workflow jobs that run carabiner -- a job's `name:`,
+    else its id, which is what GitHub calls its check -- and of the jobs that
+    call a local reusable workflow holding one, whose checks GitHub names
+    `caller / job`. Read by DRILL014, which proves one of them is required
+    rather than merely present."""
+    docs = [(wf.relative_to(root).as_posix(), doc) for wf, doc in _workflows(root)]
+    runs = {path: {str(job.get("name") or job_id)
+                   for job_id, job in _jobs(doc).items()
+                   if isinstance(job, dict) and any(
+                       _RUNS_CARABINER.search(f"{s.get('uses', '')} {s.get('run', '')}")
+                       for s in job.get("steps") or [] if isinstance(s, dict))}
+            for path, doc in docs}
+    callers = {str(job.get("name") or job_id)
+               for _path, doc in docs for job_id, job in _jobs(doc).items()
+               if isinstance(job, dict) and str(job.get("uses", "")).startswith(_LOCAL)
+               and runs.get(str(job["uses"])[2:].partition("@")[0])}
+    return set().union(*runs.values(), callers)
 
 
 def _untrusted_upstream(doc: dict, upstream: dict[str, set[str]]) -> bool:
@@ -204,7 +291,7 @@ def _untrusted_upstream(doc: dict, upstream: dict[str, set[str]]) -> bool:
 
 
 def _steps(doc: dict):
-    for job_name, job in (doc.get("jobs") or {}).items():
+    for job_name, job in _jobs(doc).items():
         if not isinstance(job, dict):
             continue
         for step in (job.get("steps") or []):
@@ -235,9 +322,8 @@ _RELEASE_MARKERS = (
 
 def _step_text(step: dict) -> str:
     """Everything in a step that could reference a context, flattened."""
-    import json as _json
     try:
-        return _json.dumps(step)
+        return json.dumps(step)
     except (TypeError, ValueError):
         return str(step)
 
@@ -249,245 +335,317 @@ _LOCAL = ("./", "$/")
 
 
 def _untrusted_ref(ref: str) -> bool:
-    """A checkout `ref:` that names the contributor's code. With no `ref:`,
-    pull_request_target and workflow_run check out the base repository's own
-    default branch -- trusted code, which fastapi's docs deploy relies on."""
-    return "github.event.pull_request" in ref or "head" in ref.lower()         or "refs/pull/" in ref
+    """A checkout `ref:` that names the contributor's code: a pull request's
+    head or merge commit, or a refs/pull/ ref. With no `ref:`, or a branch of
+    the base repository like `refs/heads/main`, pull_request_target and
+    workflow_run check out trusted code -- fastapi's docs deploy relies on the
+    first, discourse's security backports on the second."""
+    expressions = " ".join(_EXPRESSION.findall(ref)).lower()
+    return "refs/pull/" in ref or "head" in expressions or "merge_commit" in expressions
+
+
+def _pr_head_checkout(doc: dict, rel: str, risky: bool) -> list[Finding]:
+    """CI001 -- the canonical secret-theft path. pull_request_target runs with
+    repository secrets AND a write token; checking out the PR head then
+    executes the attacker's code with both in scope."""
+    if not risky:
+        return []
+    out = []
+    for job_name, job, step in _steps(doc):
+        uses = str(step.get("uses", ""))
+        ref = str((step.get("with") or {}).get("ref", ""))
+        if uses.startswith("actions/checkout") and _untrusted_ref(ref):
+            # A job-level `if:` comparing the PR author is a real mitigation --
+            # a login is not attacker-settable. Discourse gates exactly this
+            # workflow to dependabot. Still reported, because these guards are
+            # easy to write wrongly, but not at the severity reserved for an
+            # open door.
+            guarded = bool(re.search(r"(user\.login|github\.actor)", str(job.get("if", ""))))
+            out.append(Finding(
+                "ci", "CI001", "high" if guarded else "critical", rel,
+                f"job '{job_name}' runs on pull_request_target and checks "
+                "out the PR head -- untrusted code runs with your secrets"
+                + (" (a job-level `if:` restricts who triggers it, which "
+                   "lowers but does not remove the risk)" if guarded else ""),
+                fix="use `pull_request`, or split into an untrusted build "
+                    "job and a privileged job that never checks out the head",
+                snippet=f"ref: {ref}"))
+    return out
+
+
+def _token_scope(doc: dict, rel: str) -> list[Finding]:
+    """CI004/CI005 -- token blast radius. With no top-level `permissions:`,
+    only the jobs that set none of their own inherit the repository default."""
+    if "permissions" not in doc:
+        bare = [n for n, job in _jobs(doc).items()
+                if isinstance(job, dict) and "permissions" not in job]
+        if not bare:
+            return []
+        return [Finding(
+            "ci", "CI004", "medium", rel,
+            "no top-level `permissions:`, and job(s) "
+            f"{', '.join(repr(n) for n in bare[:5])} set none of their own -- "
+            "they inherit the repository default, which on older repos is write-all",
+            fix="add `permissions: {contents: read}` at the top level and "
+                "widen only the jobs that need it",
+            snippet="permissions: <absent>")]
+    return [Finding(
+        "ci", "CI005", "medium", rel,
+        f"top-level write permission granted ({w})",
+        fix="move the write scope onto the single job that needs it",
+        snippet=f"permissions {w}") for w in _perm_writes(doc["permissions"])]
+
+
+def _release_without_release(doc: dict, rel: str) -> list[Finding]:
+    """CI011 -- a tag that ships artefacts but leaves no Release behind. The
+    tag exists, PyPI and the registry get the build, and the repo's Releases
+    page still shows the previous version. Anyone evaluating the project reads
+    a stale version, and the artefacts ship without the release notes or
+    provenance a Release would carry."""
+    raw_on = doc.get("on", doc.get(True))
+    push = raw_on.get("push") if isinstance(raw_on, dict) else None
+    if not (isinstance(push, dict) and push.get("tags")):
+        return []
+    texts = [_step_text(step).lower() for _job_name, _job, step in _steps(doc)]
+    publishes = any(m in t for t in texts for m in _PUBLISH_MARKERS)
+    creates_release = any(m in t for t in texts for m in _RELEASE_MARKERS)
+    if not publishes or creates_release:
+        return []
+    return [Finding(
+        "ci", "CI011", "low", rel,
+        "publishes artefacts on a tag but never creates a GitHub "
+        "Release -- the tag ships and the Releases page stays stale",
+        fix="add a step that runs `gh release create \"$GITHUB_REF_NAME\" "
+            "--generate-notes dist/*` (needs `contents: write` on that "
+            "job), and assert it exists afterwards",
+        snippet="on.push.tags without a release step")]
+
+
+def _untrusted_trigger_jobs(doc: dict, rel: str, risky: bool) -> list[Finding]:
+    """CI006, CI008, CI010. pull_request_target and workflow_run both run in
+    the context of the base repository, with its secrets and a write token,
+    while the code being handled belongs to whoever opened the pull request.
+    Everything here is only a finding because of that combination."""
+    if not risky:
+        return []
+    out = []
+    for job_name, job in _jobs(doc).items():
+        if not isinstance(job, dict):
+            continue
+        steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
+        blob = " ".join(_step_text(s) for s in steps) + _step_text(
+            {k: v for k, v in job.items() if k != "steps"})
+
+        # CI006 -- a real secret in reach of code the attacker supplied.
+        secrets_used = set(re.findall(r"secrets\.([A-Za-z_][A-Za-z0-9_]*)", blob))
+        secrets_used.discard("GITHUB_TOKEN")
+        untrusted = [s for s in steps if "checkout" in str(s.get("uses", ""))
+                     and _untrusted_ref(str((s.get("with") or {}).get("ref", "")))]
+        if secrets_used and untrusted:
+            out.append(Finding(
+                "ci", "CI006", "high", rel,
+                f"job '{job_name}' runs on an untrusted trigger, checks out "
+                f"code, and has repository secrets in scope "
+                f"({', '.join(sorted(secrets_used)[:3])}) -- anything the "
+                "checked-out code executes can read them",
+                fix="split it: an unprivileged job that handles the PR code, "
+                    "and a privileged job that never checks it out",
+                snippet=", ".join(sorted(secrets_used)[:3])))
+
+        # CI008 -- checkout leaves the token in .git/config unless told not
+        # to, and every later step in the job can read it.
+        if any(str((st.get("with") or {}).get("persist-credentials", "")).lower() != "false"
+               for st in untrusted):
+            out.append(Finding(
+                "ci", "CI008", "high", rel,
+                f"job '{job_name}' checks out on an untrusted trigger "
+                "without `persist-credentials: false` -- the token stays "
+                "in .git/config and any later step, including one running "
+                "the contributor's build scripts, can read it",
+                fix="set `persist-credentials: false` on the checkout, or "
+                    "do not check out untrusted code in a privileged job",
+                snippet="persist-credentials not disabled"))
+
+        # CI010 -- a cache written from an untrusted trigger is a cache the
+        # attacker can poison for later privileged runs.
+        if any("actions/cache" in str(s.get("uses", "")) for s in steps):
+            out.append(Finding(
+                "ci", "CI010", "medium", rel,
+                f"job '{job_name}' restores and saves a cache on an untrusted "
+                "trigger -- a poisoned entry is replayed into later runs",
+                fix="use actions/cache/restore with a read-only key here, and "
+                    "save the cache only from trusted branches",
+                snippet="actions/cache on an untrusted trigger"))
+    return out
+
+
+def _inherited_secrets(doc: dict, rel: str, risky: bool) -> list[Finding]:
+    """CI009 -- `secrets: inherit` hands every repository secret to another
+    workflow file, including whatever that file grows into later."""
+    out = []
+    for job_name, job in _jobs(doc).items():
+        if not isinstance(job, dict) or str(job.get("secrets", "")).lower() != "inherit":
+            continue
+        called = str(job.get("uses", ""))
+        # Inheriting into your own reusable workflow crosses no trust
+        # boundary -- same repository, same secrets, same reviewers. Every one
+        # of these in a 60-repo corpus was local, and flagging them would have
+        # added 106 findings that mean nothing. The risk is handing every
+        # secret to a workflow someone else controls.
+        if called.startswith(_LOCAL) or not called:
+            continue
+        out.append(Finding(
+            "ci", "CI009", "high" if risky else "medium", rel,
+            f"job '{job_name}' calls `{called}` with `secrets: inherit` -- a "
+            "workflow in another repository receives every secret you have, "
+            "including ones added long after this line was written",
+            fix="pass named secrets explicitly under `secrets:`",
+            snippet=called))
+    return out
+
+
+def _sinks(step: dict):
+    """(what, text) for each part of a step that runs as code: `run:`, and
+    actions/github-script's `script:`, which is JavaScript run with the
+    workflow's token."""
+    if "run" in step:
+        yield "a `run:` block", str(step["run"])
+    if str(step.get("uses", "")).startswith("actions/github-script"):
+        yield "actions/github-script's `script:`", str((step.get("with") or {}).get("script", ""))
+
+
+def _injections(steps, rel: str, input_severity) -> list[Finding]:
+    """CI002 -- script injection. The PR title becomes shell. `steps` holds
+    (where, step) pairs; `input_severity(name)` rates an interpolated input,
+    None when it cannot carry text."""
+    out = []
+    for where, step in steps:
+        for what, text in _sinks(step):
+            emitted = _emitted(text)
+            m = _INJECTABLE.search(emitted)
+            if m:
+                out.append(Finding(
+                    "ci", "CI002", "high", rel,
+                    f"{where} interpolates attacker-controlled context directly "
+                    f"into {what} -- a crafted PR title or branch name executes "
+                    "as code on your runner",
+                    fix="pass it through `env:` and reference \"$VAR\" quoted in "
+                        "the script; the value is then data, not code",
+                    snippet=m.group(0)))
+                continue
+            rated = [(sev, m) for m in _INPUT.finditer(emitted)
+                     if (sev := input_severity(m.group(1)))]
+            if rated:
+                sev, m = max(rated, key=lambda r: rank(r[0]))
+                out.append(Finding(
+                    "ci", "CI002", sev, rel,
+                    f"{where} interpolates the input '{m.group(1)}' into {what} -- "
+                    + ("free-form text, though it takes someone who can already "
+                       "trigger the workflow" if sev == "medium" else
+                       "it holds whatever the caller passes, and runs as code if a "
+                       "caller passes text an outsider wrote, such as a PR title"),
+                    fix="pass it through `env:` and reference \"$VAR\" quoted",
+                    snippet=m.group(0)))
+    return out
+
+
+def _unpinned(refs, rel: str, own) -> list[Finding]:
+    """CI003 -- mutable references to someone else's code. `refs` holds
+    (kind, uses) pairs; `own` returns the scanned repository's slug, resolved
+    only once something unpinned is found: a repository that pins everything
+    should not pay for a subprocess to be told so."""
+    out = []
+    # One unpinned reference is one decision, however many steps use it:
+    # tokio reaches dtolnay/rust-toolchain@stable 34 times in a single
+    # workflow, and 34 identical findings is a wall, not a report.
+    seen: set[str] = set()
+    for kind, uses in refs:
+        if not uses or uses in seen or uses.startswith((*_LOCAL, "docker://")):
+            continue
+        seen.add(uses)
+        ref = uses.partition("@")[2]
+        if ref and _SHA.match(ref):
+            continue
+        verdict = _pin_severity(uses, ref, own())
+        if verdict is None:
+            continue
+        sev, why = verdict
+        out.append(Finding(
+            "ci", "CI003", sev, rel,
+            f"{kind} `{uses}` is not pinned to a commit -- {why}",
+            fix="pin to a full 40-character commit SHA and let Dependabot bump it",
+            snippet=uses))
+    return out
+
+
+def _composite_steps(doc) -> list[dict]:
+    runs = doc.get("runs") if isinstance(doc, dict) else None
+    if not isinstance(runs, dict) or runs.get("using") != "composite":
+        return []
+    return [s for s in runs.get("steps") or [] if isinstance(s, dict)]
+
+
+def _self_hosted(doc: dict, rel: str, risky: bool) -> list[Finding]:
+    """CI007 -- anyone's PR executes on your hardware."""
+    out = []
+    for job_name, job in _jobs(doc).items():
+        if not isinstance(job, dict):
+            continue
+        runs_on = job.get("runs-on")
+        flat = runs_on if isinstance(runs_on, str) else " ".join(map(str, runs_on or []))
+        if "self-hosted" in flat:
+            out.append(Finding(
+                "ci", "CI007", "high" if risky else "low", rel,
+                f"job '{job_name}' uses a self-hosted runner"
+                + (" on an untrusted trigger" if risky else ""),
+                fix="use ephemeral runners; a persistent self-hosted runner "
+                    "on a public repo executes every stranger's PR",
+                snippet=f"runs-on: {flat}"))
+    return out
 
 
 def run(root: pathlib.Path) -> list[Finding]:
     out: list[Finding] = []
-    # Sentinel rather than None, because None is a real answer here: "asked, and
-    # this repository has no resolvable slug". Retrying that on every step would
-    # shell out once per unpinned action.
-    own: str | None = _UNRESOLVED
+    own = functools.cache(lambda: _own_slug(root))
     upstream_triggers = _workflow_triggers(root)
-    for wf in sorted((root / WORKFLOWS).glob("*.y*ml")):
+    for wf, doc in _workflows(root):
         rel = wf.relative_to(root).as_posix()
-        try:
-            doc = yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
-        except yaml.YAMLError as e:
+        if isinstance(doc, yaml.YAMLError):
             out.append(Finding("ci", "CI000", "low", rel,
                                "workflow is not parseable YAML",
                                fix="fix the syntax; carabiner skipped this file",
-                               snippet=str(e)[:120]))
+                               # The parser's message without its line and
+                               # column, which move with every edit above it.
+                               snippet=str(getattr(doc, "problem", None) or doc)[:120]))
             continue
         if not isinstance(doc, dict):
             continue
-
         triggers = _triggers(doc)
-        risky_trigger = "pull_request_target" in triggers or (
+        risky = "pull_request_target" in triggers or (
             "workflow_run" in triggers and _untrusted_upstream(doc, upstream_triggers))
-
-        # CI001 -- the canonical secret-theft path. pull_request_target runs
-        # with repository secrets AND a write token; checking out the PR head
-        # then executes the attacker's code with both in scope.
-        if risky_trigger:
-            for job_name, _job, step in _steps(doc):
-                uses = str(step.get("uses", ""))
-                ref = str((step.get("with") or {}).get("ref", ""))
-                if uses.startswith("actions/checkout") and _untrusted_ref(ref):
-                    # A job-level `if:` comparing the PR author is a real
-                    # mitigation -- a login is not attacker-settable. Discourse
-                    # gates exactly this workflow to dependabot. Still reported,
-                    # because these guards are easy to write wrongly, but not at
-                    # the severity reserved for an open door.
-                    guard = str(_job.get("if", ""))
-                    guarded = bool(re.search(r"(user\.login|github\.actor)", guard))
-                    out.append(Finding(
-                        "ci", "CI001", "high" if guarded else "critical", rel,
-                        f"job '{job_name}' runs on pull_request_target and checks "
-                        "out the PR head -- untrusted code runs with your secrets"
-                        + (" (a job-level `if:` restricts who triggers it, which "
-                           "lowers but does not remove the risk)" if guarded else ""),
-                        fix="use `pull_request`, or split into an untrusted build "
-                            "job and a privileged job that never checks out the head",
-                        snippet=f"ref: {ref}", line=None))
-
-        # CI004/CI005 -- token blast radius.
-        if "permissions" not in doc:
-            out.append(Finding(
-                "ci", "CI004", "medium", rel,
-                "no top-level `permissions:` -- the workflow inherits the "
-                "repository default, which on older repos is write-all",
-                fix="add `permissions: {contents: read}` at the top level and "
-                    "widen only the jobs that need it",
-                snippet="permissions: <absent>"))
-        else:
-            for w in _perm_writes(doc["permissions"]):
-                out.append(Finding(
-                    "ci", "CI005", "medium", rel,
-                    f"top-level write permission granted ({w})",
-                    fix="move the write scope onto the single job that needs it",
-                    snippet=f"permissions {w}"))
-
-        # CI011 -- a tag that ships artefacts but leaves no Release behind.
-        # The tag exists, PyPI and the registry get the build, and the repo's
-        # Releases page still shows the previous version. Anyone evaluating the
-        # project reads a stale version, and the artefacts ship without the
-        # release notes or provenance a Release would carry.
-        raw_on = doc.get("on", doc.get(True))
-        push = raw_on.get("push") if isinstance(raw_on, dict) else None
-        on_tags = isinstance(push, dict) and bool(push.get("tags"))
-        if on_tags:
-            publishes = creates_release = False
-            for _job_name, _job, step in _steps(doc):
-                text = _step_text(step).lower()
-                if any(marker in text for marker in _RELEASE_MARKERS):
-                    creates_release = True
-                if any(marker in text for marker in _PUBLISH_MARKERS):
-                    publishes = True
-            if publishes and not creates_release:
-                out.append(Finding(
-                    "ci", "CI011", "low", rel,
-                    "publishes artefacts on a tag but never creates a GitHub "
-                    "Release -- the tag ships and the Releases page stays stale",
-                    fix="add a step that runs `gh release create \"$GITHUB_REF_NAME\" "
-                        "--generate-notes dist/*` (needs `contents: write` on that "
-                        "job), and assert it exists afterwards",
-                    snippet="on.push.tags without a release step"))
-
-        # ---- the untrusted-trigger family -------------------------------
-        # pull_request_target and workflow_run both run in the context of the
-        # base repository, with its secrets and a write token, while the code
-        # being handled belongs to whoever opened the pull request. Everything
-        # below is only a finding because of that combination.
-        for job_name, job in (doc.get("jobs") or {}).items():
-            if not isinstance(job, dict) or not risky_trigger:
-                continue
-            steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
-            blob = " ".join(_step_text(s) for s in steps) + _step_text(
-                {k: v for k, v in job.items() if k != "steps"})
-
-            # CI006 -- a real secret in reach of code the attacker supplied.
-            secrets_used = set(re.findall(
-                r"secrets\.([A-Za-z_][A-Za-z0-9_]*)", blob))
-            secrets_used.discard("GITHUB_TOKEN")
-            untrusted = [s for s in steps if "checkout" in str(s.get("uses", ""))
-                         and _untrusted_ref(str((s.get("with") or {}).get("ref", "")))]
-            if secrets_used and untrusted:
-                out.append(Finding(
-                    "ci", "CI006", "high", rel,
-                    f"job '{job_name}' runs on an untrusted trigger, checks out "
-                    f"code, and has repository secrets in scope "
-                    f"({', '.join(sorted(secrets_used)[:3])}) -- anything the "
-                    "checked-out code executes can read them",
-                    fix="split it: an unprivileged job that handles the PR code, "
-                        "and a privileged job that never checks it out",
-                    snippet=", ".join(sorted(secrets_used)[:3])))
-
-            # CI008 -- checkout leaves the token in .git/config unless told not
-            # to, and every later step in the job can read it.
-            for st in untrusted:
-                with_ = st.get("with") or {}
-                if str(with_.get("persist-credentials", "")).lower() != "false":
-                    out.append(Finding(
-                        "ci", "CI008", "high", rel,
-                        f"job '{job_name}' checks out on an untrusted trigger "
-                        "without `persist-credentials: false` -- the token stays "
-                        "in .git/config and any later step, including one running "
-                        "the contributor's build scripts, can read it",
-                        fix="set `persist-credentials: false` on the checkout, or "
-                            "do not check out untrusted code in a privileged job",
-                        snippet="persist-credentials not disabled"))
-                    break
-
-            # CI010 -- a cache written from an untrusted trigger is a cache the
-            # attacker can poison for later privileged runs.
-            if any("actions/cache" in str(s.get("uses", "")) for s in steps):
-                out.append(Finding(
-                    "ci", "CI010", "medium", rel,
-                    f"job '{job_name}' restores and saves a cache on an untrusted "
-                    "trigger -- a poisoned entry is replayed into later runs",
-                    fix="use actions/cache/restore with a read-only key here, and "
-                        "save the cache only from trusted branches",
-                    snippet="actions/cache on an untrusted trigger"))
-
-        # CI009 -- `secrets: inherit` hands every repository secret to another
-        # workflow file, including whatever that file grows into later.
-        for job_name, job in (doc.get("jobs") or {}).items():
-            if not isinstance(job, dict):
-                continue
-            if str(job.get("secrets", "")).lower() != "inherit":
-                continue
-            called = str(job.get("uses", ""))
-            # Inheriting into your own reusable workflow crosses no trust
-            # boundary -- same repository, same secrets, same reviewers. Every
-            # one of these in a 60-repo corpus was local, and flagging them
-            # would have added 106 findings that mean nothing. The risk is
-            # handing every secret to a workflow someone else controls.
-            if called.startswith(_LOCAL) or not called:
-                continue
-            out.append(Finding(
-                "ci", "CI009", "high" if risky_trigger else "medium", rel,
-                f"job '{job_name}' calls `{called}` with `secrets: inherit` -- a "
-                "workflow in another repository receives every secret you have, "
-                "including ones added long after this line was written",
-                fix="pass named secrets explicitly under `secrets:`",
-                snippet=called))
-
-        for job_name, _job, step in _steps(doc):
-            # CI002 -- script injection. The PR title becomes shell.
-            script = str(step.get("run", ""))
-            m = _INJECTABLE.search(script)
-            if m:
-                out.append(Finding(
-                    "ci", "CI002", "high", rel,
-                    f"job '{job_name}' interpolates attacker-controlled context "
-                    "directly into a `run:` block -- a crafted PR title or branch "
-                    "name executes as shell on your runner",
-                    fix="pass it through `env:` and reference \"$VAR\" quoted in "
-                        "the script; the value is then data, not code",
-                    snippet=m.group(0)))
-            elif free := [n for n in re.findall(r"github\.event\.inputs\.([A-Za-z0-9_-]+)", script, re.I)
-                          if _free_text_input(doc, n)]:
-                out.append(Finding(
-                    "ci", "CI002", "medium", rel,
-                    f"job '{job_name}' interpolates the workflow_dispatch input "
-                    f"'{free[0]}' into a `run:` block -- free-form text, though it "
-                    "takes someone who can already trigger the workflow",
-                    fix="pass it through `env:` and reference \"$VAR\" quoted",
-                    snippet=f"github.event.inputs.{free[0]}"))
-
-            # CI003 -- mutable action references.
-            uses = str(step.get("uses", ""))
-            if uses and not uses.startswith((*_LOCAL, "docker://")):
-                ref = uses.partition("@")[2]
-                if not ref or not _SHA.match(ref):
-                    # Resolved on the first unpinned reference and not before:
-                    # a repository that pins everything should not pay for a
-                    # subprocess to be told so.
-                    if own is _UNRESOLVED:
-                        own = _own_slug(root)
-                    verdict = _pin_severity(uses, ref, own)
-                    if verdict is None:
-                        continue
-                    sev, why = verdict
-                    out.append(Finding(
-                        "ci", "CI003", sev, rel,
-                        f"action `{uses}` is not pinned to a commit -- {why}",
-                        fix="pin to a full 40-character commit SHA and let "
-                            "Dependabot bump it",
-                        # Deliberately NOT keyed on the job: one unpinned action
-                        # reference is one decision, however many steps use it.
-                        # tokio reaches dtolnay/rust-toolchain@stable 34 times in
-                        # a single workflow, and 34 identical lines is a wall,
-                        # not a report. Dedup in the CLI collapses these.
-                        snippet=uses))
-
-        # CI007 -- anyone's PR executes on your hardware.
-        for job_name, job in (doc.get("jobs") or {}).items():
-            if not isinstance(job, dict):
-                continue
-            runs_on = job.get("runs-on")
-            flat = runs_on if isinstance(runs_on, str) else " ".join(
-                map(str, runs_on or []))
-            if "self-hosted" in flat:
-                out.append(Finding(
-                    "ci", "CI007", "high" if risky_trigger else "low", rel,
-                    f"job '{job_name}' uses a self-hosted runner"
-                    + (" on an untrusted trigger" if risky_trigger else ""),
-                    fix="use ephemeral runners; a persistent self-hosted runner "
-                        "on a public repo executes every stranger's PR",
-                    snippet=f"runs-on: {flat}"))
+        out += _pr_head_checkout(doc, rel, risky)
+        out += _token_scope(doc, rel)
+        out += _release_without_release(doc, rel)
+        out += _untrusted_trigger_jobs(doc, rel, risky)
+        out += _inherited_secrets(doc, rel, risky)
+        steps = [(f"job '{name}'", step) for name, _job, step in _steps(doc)]
+        out += _injections(steps, rel, functools.partial(_input_severity, doc))
+        refs = [("action", str(step.get("uses", ""))) for _where, step in steps]
+        refs += [("reusable workflow", str(job.get("uses", "")))
+                 for job in _jobs(doc).values() if isinstance(job, dict)]
+        out += _unpinned(refs, rel, own)
+        out += _self_hosted(doc, rel, risky)
+    for path in action_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            action_steps = _composite_steps(yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")))
+        except yaml.YAMLError as e:
+            out.append(Finding("ci", "CI000", "low", rel, "action metadata is not parseable YAML",
+                               fix="fix the syntax; carabiner skipped this file",
+                               snippet=str(getattr(e, "problem", None) or e)[:120]))
+            continue
+        # An action's inputs are whatever its caller passes, a PR title included.
+        out += _injections([("the action", step) for step in action_steps], rel,
+                           lambda _name: "low")
+        out += _unpinned([("action", str(step.get("uses", ""))) for step in action_steps], rel, own)
     return out
