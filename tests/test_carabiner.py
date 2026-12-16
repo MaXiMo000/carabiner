@@ -1444,13 +1444,13 @@ def test_env_key_words_are_matched_as_tokens_not_substrings():
     """strapi's LINEAR_CMS_STATUS_WAITING_ON_AUTHOR=<uuid> was reported as a
     critical credential because "AUTHOR" contains "AUTH". Substring matching on
     a key name finds words that are not there."""
-    from carabiner.engines.repo import _secretish_key
+    from carabiner.engines._credentials import secret_name
     for key in ("LINEAR_CMS_STATUS_WAITING_ON_AUTHOR", "SORT_KEY", "PRIMARY_KEY",
                 "CACHE_KEY", "AUTHORIZED_USERS", "SESSION_TIMEOUT"):
-        check(f"{key} is not secret-shaped", _secretish_key(key), False)
+        check(f"{key} is not secret-shaped", secret_name(key), False)
     for key in ("JWT_SECRET", "API_KEY", "DB_PASSWORD", "ACCESS_KEY_ID",
-                "GITHUB_TOKEN", "CLIENT_SECRET"):
-        check(f"{key} is secret-shaped", _secretish_key(key), True)
+                "GITHUB_TOKEN", "CLIENT_SECRET", "PRIVATE_KEY", "AUTH_TOKEN"):
+        check(f"{key} is secret-shaped", secret_name(key), True)
 
 
 def test_action_pinning_severity_is_shaped_by_ref_and_publisher():

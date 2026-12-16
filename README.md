@@ -204,7 +204,8 @@ docker run --rm -v "$PWD:/repo:ro" ghcr.io/maximo000/carabiner:0.4.1 scan --all
 
 The image bundles gitleaks and osv-scanner, runs as a non-root user, pins its
 base by digest, checksum-verifies every binary it downloads, and ships with a
-build-provenance attestation.
+build-provenance attestation. Mount the repository at `/repo`: it is the one
+directory git inside the image is told to trust.
 
 ## As a pre-commit hook
 

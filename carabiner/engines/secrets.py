@@ -136,16 +136,23 @@ def _scan(binary: str, root: pathlib.Path, history: bool) -> list[Finding]:
             # History scanning needs none of this: git objects were committed,
             # so a .gitignore'd directory cannot appear there to begin with.
             cmd += ["--config", str(_skip_config(tmp))]
-        _, err = _tool.invoke(cmd, ok_codes=(0, _LEAKS_FOUND))
-        if err:
-            return [_err(err)]
-        if not report.exists():
-            return []
-        try:
-            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"),
-                          history, root)
-        except (json.JSONDecodeError, ValueError) as e:
-            return [_err(f"unparseable report: {e}")]
+        return _run_report(cmd, report, history, root)
+
+
+def _run_report(cmd: list[str], report: pathlib.Path, history: bool,
+                root: pathlib.Path) -> list[Finding]:
+    """Run gitleaks and read its JSON report: a failure or an unreadable
+    report is a finding, never an empty result."""
+    _, err = _tool.invoke(cmd, ok_codes=(0, _LEAKS_FOUND))
+    if err:
+        return [_err(err)]
+    if not report.exists():
+        return []
+    try:
+        return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"),
+                      history, root)
+    except (json.JSONDecodeError, ValueError) as e:
+        return [_err(f"unparseable report: {e}")]
 
 
 def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
@@ -157,16 +164,7 @@ def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
         cmd = [binary, "git", "--staged", str(root), "--no-banner", "--redact",
                "--exit-code", str(_LEAKS_FOUND),
                "--report-format", "json", "--report-path", str(report)]
-        _, err = _tool.invoke(cmd, ok_codes=(0, _LEAKS_FOUND))
-        if err:
-            return [_err(err)]
-        if not report.exists():
-            return []
-        try:
-            return _parse(json.loads(report.read_text(encoding="utf-8", errors="replace") or "[]"),
-                          False, root)
-        except (json.JSONDecodeError, ValueError) as e:
-            return [_err(f"unparseable report: {e}")]
+        return _run_report(cmd, report, False, root)
 
 
 def _merge_history(tree: list[Finding], history: list[Finding]) -> list[Finding]:
@@ -221,7 +219,4 @@ def run(root: pathlib.Path, full: bool = False,
     findings = _scan(binary, root, history=False)
     if full and _has_history(root):
         findings = _merge_history(findings, _scan(binary, root, history=True))
-    if changed is not None:
-        findings = [f for f in findings
-                    if f.path in changed or f.rule == "ENGINE-ERROR"]
     return findings

@@ -43,8 +43,10 @@ RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin carabiner
 USER 10001
 
 # git refuses to operate on a directory owned by someone else, which is exactly
-# what a mounted repo looks like from inside the container.
-RUN git config --global --add safe.directory '*'
+# what a mounted repo looks like from inside the container. Only the documented
+# mount point is trusted: '*' would also run the hooks and config of any other
+# repository that ended up in here.
+RUN git config --global --add safe.directory /repo
 
 WORKDIR /repo
 ENTRYPOINT ["carabiner"]

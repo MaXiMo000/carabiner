@@ -15,6 +15,7 @@ import re
 
 import yaml
 
+from ._credentials import placeholder
 from ..finding import Finding
 
 JENKINS = ("Jenkinsfile", "jenkinsfile", "Jenkinsfile.groovy")
@@ -52,8 +53,6 @@ _GROOVY_UNTRUSTED = re.compile(
 # known miss in test_carabiner.py rather than left undocumented.
 _CREDENTIAL_LITERAL = re.compile(
     r"""(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*['"]([^'"\s]{8,})['"]""")
-_PLACEHOLDER = ("change", "your", "xxx", "todo", "replace", "placeholder",
-                "example", "dummy", "credentials(", "${", "<")
 
 # CircleCI orbs: `volatile` always resolves to the newest publish.
 _ORB_VOLATILE = re.compile(r"@volatile\b")
@@ -100,7 +99,7 @@ def _jenkins(path: pathlib.Path, rel: str) -> list[Finding]:
             snippet=u.group(0)[:50],
             line=text[:m.start()].count("\n") + 1))
     for m in _CREDENTIAL_LITERAL.finditer(text):
-        if any(p in m.group(0).lower() for p in _PLACEHOLDER):
+        if placeholder(m.group(0)):
             continue
         out.append(Finding(
             "ci", "JEN002", "high", rel,
