@@ -283,6 +283,8 @@ footer{border-top:1px solid var(--rule);padding:26px 0 44px;display:flex;
 
 <span class="m">steps:</span>
   - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0
   - uses: <span class="g">MaXiMo000/carabiner@v0.4.1</span>
   - uses: github/codeql-action/upload-sarif@v3
     with:
@@ -296,8 +298,8 @@ footer{border-top:1px solid var(--rule);padding:26px 0 44px;display:flex;
     hooks:
       - id: carabiner
 
-<span class="d"># the fast path is budgeted under 2s — anything slower
-# gets uninstalled from pre-commit inside a week</span></pre>
+<span class="d"># runs `carabiner scan --diff`: only what the commit
+# touches, because a slow hook gets uninstalled</span></pre>
   </div>
   <div class="term panel" id="p3" role="tabpanel" aria-labelledby="t3" hidden>
     <div class="bar"><span>shell</span><span>bash</span></div>
@@ -320,9 +322,10 @@ footer{border-top:1px solid var(--rule);padding:26px 0 44px;display:flex;
     <thead><tr><th>Engine</th><th>Checks</th><th>Needs</th></tr></thead>
     <tbody>
       <tr><td>ci · Actions</td>
-        <td><code>pull_request_target</code> with a PR-head checkout · script injection from
-        <code>github.event</code> into <code>run:</code> · unpinned actions · token blast radius ·
-        self-hosted runners</td><td>nothing</td></tr>
+        <td>workflows and composite actions: <code>pull_request_target</code> with a PR-head
+        checkout · script injection from <code>github.event</code> or an input into
+        <code>run:</code> and <code>github-script</code> · unpinned actions and reusable
+        workflows · token blast radius · self-hosted runners</td><td>nothing</td></tr>
       <tr><td>ci · GitLab</td>
         <td>script injection from a merge-request title or branch name · unpinned remote
         <code>include:</code> · mutable image and service tags</td><td>nothing</td></tr>

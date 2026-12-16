@@ -138,22 +138,19 @@ would pin 59 action reference(s)
 $ carabiner fix
 ```
 
-Unpinned actions (`CI003`) are about half of every finding across the
-repositories carabiner has been run on. `carabiner fix` resolves each tag or
+Unpinned actions (`CI003`) are 300 of the 576 findings in the
+[pinned benchmark](#accuracy-measured). `carabiner fix` resolves each tag or
 branch to the commit it points at today and pins it, keeping the tag as a
 `# v7` comment -- which is what Dependabot reads to keep bumping a pinned
 action. Nothing that runs changes; it just stops being able to change
 without a diff.
 
-Measured on six well-known repositories: django (59 references pinned),
-grafana (226), rich (12), httpx (4), pydantic and vite (already pinned).
-Every workflow's YAML was otherwise identical afterwards, `CI003` went to
-zero, and the SHAs match what GitHub reports for each tag. Lines are
-rewritten in place, never re-serialised, so comments, quoting and CRLF line
-endings survive; your own repository's actions and local `./`/`$/` actions
-are left alone; a reference that can't be resolved is listed and fails the
-command rather than being guessed. Set `GITHUB_TOKEN` for more than 60
-lookups an hour.
+Lines are rewritten in place, never re-serialised, so comments, quoting and
+CRLF line endings survive; your own repository's actions and local
+`./`/`$/` actions are left alone; a reference that can't be resolved is listed
+and fails the command rather than being guessed. Workflows, the root
+`action.yml` and local composite actions are all covered. Set `GITHUB_TOKEN`
+for more than 60 lookups an hour.
 
 It deliberately does **not** add `permissions:` or `persist-credentials:
 false` for you: either can break a job that pushes, comments or publishes,
@@ -169,6 +166,8 @@ permissions:
 
 steps:
   - uses: actions/checkout@v4
+    with:
+      fetch-depth: 0   # --all reads secrets from the whole history
   - uses: MaXiMo000/carabiner@v0.4.1
   - uses: github/codeql-action/upload-sarif@v3
     with:
@@ -222,13 +221,10 @@ repos:
 ```
 
 The hook runs `carabiner scan --diff`: only the files the commit touches, and
-gitleaks' own staged-changes mode for secrets. The whole-tree fast path measured
-**0.41s–0.83s** across ten well-known repositories
-(requests, flask, fastapi, express, axios, prettier, gin, ripgrep, bat) and
-**2.3s** on a 302MB monorepo (next.js). Anything slower gets uninstalled from
-pre-commit inside a week, which is why `deps` runs only under `--all`: its OSV
-lookups cost 0.7–9.3s on those same repos and are the only thing that ever blew
-the budget.
+gitleaks' own staged-changes mode for secrets. A hook that costs seconds gets
+uninstalled inside a week, so the fast path has a 2s budget, and `deps` runs
+only under `--all`: its OSV lookups go over the network on every run. A test
+keeps `deps` out of the fast path.
 
 ## Engines
 
@@ -243,34 +239,12 @@ the budget.
 | `secrets` | working tree every commit; history behind `--all` and one severity higher, because deleting the file is not remediation | `gitleaks` |
 | `deps` | lockfile advisories across PyPI, npm, Go, Maven, crates.io and more; ids normalised to CVE so two scanners cannot report one problem twice | `osv-scanner` |
 
-**Severity is calibrated against real repositories.** Across 60 public projects
-the default output is a median of **9 findings per repo**; another ~800
-informational ones are counted but not listed until you ask with `--info`. A
-version tag on an action is informational; a *moving branch* in someone else's
-repository is not. A private key under `tests/` is reported lower than one in
-`config/`.
-
-**Re-run since, on a different sample.** 30 popular, unrelated public repos —
-Python, JS/TS, Go, Rust, Ruby, Java — shallow-cloned fresh and scanned with
-`--all`, gitleaks and osv-scanner installed. 28 of 30 produced at least one new
-finding; `expressjs/express` and `spf13/cobra` scanned clean. Median scan time
-was **10.5s**, osv-scanner's live lookup included. The single largest number —
-3,339, on `facebook/react` — came from a sprawling, decade-old monorepo with
-dozens of workflow files and an equally old lockfile: real surface area, not a
-scanner malfunction.
-
-The dominant rule by far was `SECRET-*`, on all but a handful of the 30 —
-almost none of it a live credential. `psf/requests` ships four real TLS
-private keys under `tests/certs/`, used by its own mTLS test suite; the
-`tests/` demotion above puts each at `medium` in the working tree, `high` only
-once history is in scope, exactly as designed. That is the pattern across the
-sample: a raw secrets scanner flags something in nearly every mature codebase,
-and almost all of it is a fixture, an example JWT in a doc, or a placeholder —
-precisely the noise the ratchet exists to keep out of a team's way, not a
-one-off blind spot in this particular tool. The signal worth a maintainer's
-time was elsewhere: unpinned actions, a missing top-level `permissions:`
-block, and dependency advisories on old transitive pins, all real and all
-still there after the fixtures are filtered out.
+**Severity is calibrated against real repositories.** Informational findings
+are counted but not listed until you ask with `--info`. A version tag on an
+action is informational; a *moving branch* in someone else's repository is
+not. A private key under `tests/` is reported lower than one in `config/`:
+a raw secrets scanner flags fixtures, example tokens in docs and placeholders
+in nearly every mature codebase, and those should not bury a live credential.
 
 **A repository referencing its own action is not reported at all.** Moving that
 tag needs push access to the repository being scanned — the same access that
@@ -290,50 +264,62 @@ other engine still runs, rather than the whole scan going down with it.
 
 ## Accuracy, measured
 
-The CI engine run over the workflows of 40 popular repositories -- pytest,
-black, ruff, uv, click, numpy, pandas, scikit-learn, transformers,
-langchain, react, vue, svelte, next.js, vscode, TypeScript, deno, bun,
-node, express, tokio, axum, ripgrep, bat, rust, go, fzf, gin, prometheus,
-traefik, kubernetes, terraform, compose, rails, laravel, mastodon,
-discourse, spring-boot, elasticsearch, airflow -- and every finding that
-fails a build by default (high and above) read by hand, along with every
-script-injection finding:
+[`benchmarks/ci_accuracy.py`](benchmarks/ci_accuracy.py) runs the `ci` engine
+over the CI configuration of 40 well-known repositories, each pinned to one
+commit (its default branch on 2026-12-16): pytest, black, ruff, uv, click,
+numpy, pandas, scikit-learn, transformers, langchain, react, vue (`vuejs/core`),
+svelte, next.js, vscode, TypeScript, deno, bun, node, express, tokio, axum,
+ripgrep, bat, rust, go, fzf, gin, prometheus, traefik, kubernetes, terraform,
+compose, rails, laravel (`laravel/framework`), mastodon, discourse,
+spring-boot, elasticsearch and airflow. Same pins, same carabiner, same
+numbers:
 
-| | before | after |
-|---|---|---|
-| high/critical findings | 5 | 2 |
-| of which correct | 2 | 2 |
-| script injection (`CI002`) | 4 | 2 |
-| of which correct | 1 | 2 |
+```bash
+python benchmarks/ci_accuracy.py
+```
 
-What the review fixed:
+| Severity | Findings |
+|---|---|
+| critical, high | 0 |
+| medium | 293 |
+| low | 28 |
+| informational, counted but not listed without `--info` | 255 |
 
-- **huggingface/transformers**, three HIGH `CI009`: callers on
-  `workflow_run` of a *schedule-only* workflow were treated as untrusted.
-  A `workflow_run` is now only as untrusted as the workflows it follows --
-  resolved by name in the same repository; one that can't be found stays
-  untrusted.
-- **denoland/deno**, three `CI002`: a `type: choice` input interpolated
-  into `run:`. GitHub rejects a dispatch value outside the options, and
-  `boolean`/`number`/`environment` inputs can't carry shell either. The
-  one real sink beside it -- the free-text `commitHash` -- is still
-  reported, and now named.
+A median repository lists **3** findings; 11 of the 40 list none.
 
-The two highs left are discourse's `check-pr-body.yml`: `pull_request_target`
-checking out the PR head with credentials persisted. Real, and already
-reported one level down from critical because a `user.login` guard limits
-it to Dependabot. The remaining findings are mostly `CI005`/`CI004`
-(write-all or default token permissions, 211) and `CI003` (unpinned
-actions; 230 of them informational version tags from GitHub itself) --
-the kind `carabiner fix` and a `permissions:` block clear.
+Every high finding was read by hand. The first run had four and all four were
+wrong: discourse checks out its own `refs/heads/main` in a step named "Check
+out trusted scripts from main", and the `heads` in it read as a pull request's
+head (three findings); spring-boot passes a commit message to `startsWith()`,
+and only the boolean reaches the shell. Both are fixed, with tests.
+
+The 57 script-injection findings (`CI002`) are all inputs interpolated into
+`run:` or `github-script`: 33 `workflow_dispatch` inputs, rated medium, and 24
+inputs of reusable workflows and composite actions, rated low because they
+hold whatever the caller passes. A random twelve, checked against the source,
+were all real interpolations of free text. The rest is mostly token
+permissions (`CI005` and `CI004`, 177) and unpinned references (`CI003`, 300,
+of which 255 are informational version tags) -- what a `permissions:` block
+and `carabiner fix` clear.
 
 ## Known limits, stated plainly
 
-- The `ci` engine covers GitHub Actions and GitLab CI. Jenkins, CircleCI and
-  Bitbucket get the other engines and nothing from that one.
+- The `ci` engine reads GitHub Actions (workflows and composite actions) and
+  GitLab CI in depth. Jenkinsfiles get regex-level checks, because Groovy is
+  not parsed; CircleCI and Azure Pipelines get the few rules in the table;
+  Bitbucket Pipelines gets nothing from it.
 - The published Docker image is `linux/amd64` only.
-- The fast path scans the whole working tree, not just changed files, so a very
-  large monorepo can exceed the 2s target.
+- Without `--diff` the fast path scans the whole working tree, so a very large
+  monorepo can exceed the 2s target.
+- `--diff` gives the secrets engine only the staged lines, so it cannot tell a
+  second key of an accepted key's shape from the first. The scan without
+  `--diff`, which reads whole files, counts them.
+- History is only as deep as the clone. A shallow CI checkout shows `--all`
+  one commit (hence `fetch-depth: 0` above), and `lock` never prunes accepted
+  history secrets from a shallow clone.
+- An accepted finding whose severity later rises -- `secrets: inherit` after
+  its workflow moves to `pull_request_target`, say -- stays accepted until the
+  next `lock`. Its fingerprint is unchanged.
 - The `secrets` engine's working-tree scan skips `node_modules`, `.venv`,
   `__pycache__`, `dist`, `build`, `vendor`, `target` and `.git` — generated or
   vendored content that has no business being read as source, and that
@@ -346,9 +332,28 @@ the kind `carabiner fix` and a `permissions:` block clear.
   still finds what's in it — a real secret checked into `node_modules` is a
   problem regardless of what carabiner shows on a pre-commit run.
 
-Tested on Linux and Windows, Python 3.10 and 3.13. `--offline` is enforced by a
-test that blocks socket creation and asserts a full scan still completes — the
-claim is checked, not documented.
+Tested on Linux, Windows and macOS with Python 3.10, 3.13 and 3.14, with
+pyright and branch coverage in CI. `--offline` is enforced by a test that
+blocks socket creation and asserts a full scan still completes — the claim is
+checked, not documented.
+
+## Project layout
+
+```
+carabiner/
+  cli.py         the commands: init, scan, drill, lock, debt, fix
+  baseline.py    the ratchet: accepting, scope, repeats, expiry
+  finding.py     the one Finding model: redaction and fingerprints
+  config.py      .carabiner.yml, and the written reason every ignore needs
+  drill.py       the hook drill and the GitHub settings drills
+  fix.py         pins action references to commit SHAs
+  engines/       one module per engine; ci dispatches to _github, _gitlab, _otherci
+  report/        human, SARIF and GitLab SAST output
+schema/          the published schema of --json findings
+benchmarks/      the pinned 40-repository run behind "Accuracy, measured"
+tests/           the suite (python tests/test_carabiner.py) and fixture repos
+site/, docs/     the project page and the README demo
+```
 
 ## What it will never do
 
