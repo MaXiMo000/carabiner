@@ -236,9 +236,15 @@ def _jobs(doc) -> dict:
 
 
 def _workflow_triggers(root: pathlib.Path) -> dict[str, set[str]]:
-    """{workflow name: its triggers} for every workflow in the repository."""
-    return {str(doc.get("name") or wf.name): _triggers(doc)
-            for wf, doc in _workflows(root) if isinstance(doc, dict)}
+    """{workflow name: its triggers} for every workflow in the repository.
+    GitHub names a workflow without `name:` by its path, and two workflows
+    can share a name: a workflow_run follows all of them."""
+    found: dict[str, set[str]] = {}
+    for wf, doc in _workflows(root):
+        if isinstance(doc, dict):
+            name = str(doc.get("name") or wf.relative_to(root).as_posix())
+            found.setdefault(name, set()).update(_triggers(doc))
+    return found
 
 
 # A step that runs carabiner: its Action, its CLI, or its container image.
@@ -246,15 +252,23 @@ _RUNS_CARABINER = re.compile(r"/carabiner@|\bcarabiner(?:\.cli|:[\w.-]+)?\s+scan
 
 
 def security_jobs(root: pathlib.Path) -> set[str]:
-    """Check names of the workflow jobs that run carabiner: a job's `name:`,
-    else its id, which is what GitHub calls its check. Read by DRILL014, which
-    proves that check is required rather than merely present."""
-    return {str(job.get("name") or job_id)
-            for _wf, doc in _workflows(root)
-            for job_id, job in _jobs(doc).items()
-            if isinstance(job, dict) and any(
-                _RUNS_CARABINER.search(f"{s.get('uses', '')} {s.get('run', '')}")
-                for s in job.get("steps") or [] if isinstance(s, dict))}
+    """Check names of the workflow jobs that run carabiner -- a job's `name:`,
+    else its id, which is what GitHub calls its check -- and of the jobs that
+    call a local reusable workflow holding one, whose checks GitHub names
+    `caller / job`. Read by DRILL014, which proves one of them is required
+    rather than merely present."""
+    docs = [(wf.relative_to(root).as_posix(), doc) for wf, doc in _workflows(root)]
+    runs = {path: {str(job.get("name") or job_id)
+                   for job_id, job in _jobs(doc).items()
+                   if isinstance(job, dict) and any(
+                       _RUNS_CARABINER.search(f"{s.get('uses', '')} {s.get('run', '')}")
+                       for s in job.get("steps") or [] if isinstance(s, dict))}
+            for path, doc in docs}
+    callers = {str(job.get("name") or job_id)
+               for _path, doc in docs for job_id, job in _jobs(doc).items()
+               if isinstance(job, dict) and str(job.get("uses", "")).startswith(_LOCAL)
+               and runs.get(str(job["uses"])[2:].partition("@")[0])}
+    return set().union(*runs.values(), callers)
 
 
 def _untrusted_upstream(doc: dict, upstream: dict[str, set[str]]) -> bool:
@@ -600,7 +614,9 @@ def run(root: pathlib.Path) -> list[Finding]:
             out.append(Finding("ci", "CI000", "low", rel,
                                "workflow is not parseable YAML",
                                fix="fix the syntax; carabiner skipped this file",
-                               snippet=str(doc)[:120]))
+                               # The parser's message without its line and
+                               # column, which move with every edit above it.
+                               snippet=str(getattr(doc, "problem", None) or doc)[:120]))
             continue
         if not isinstance(doc, dict):
             continue
@@ -626,7 +642,7 @@ def run(root: pathlib.Path) -> list[Finding]:
         except yaml.YAMLError as e:
             out.append(Finding("ci", "CI000", "low", rel, "action metadata is not parseable YAML",
                                fix="fix the syntax; carabiner skipped this file",
-                               snippet=str(e)[:120]))
+                               snippet=str(getattr(e, "problem", None) or e)[:120]))
             continue
         # An action's inputs are whatever its caller passes, a PR title included.
         out += _injections([("the action", step) for step in action_steps], rel,

@@ -558,6 +558,79 @@ def test_an_accepted_engine_error_is_never_honoured():
               [e for e in baseline.load(root).values() if e["rule"] == "ENGINE-ERROR"], [])
 
 
+def test_review_findings_on_engine_and_drill_accuracy():
+    """Smaller edges from the same review, each a wrong answer on a real shape."""
+    import subprocess, tempfile
+    from carabiner import drill
+    from carabiner.engines import _github, ci as C, secrets
+
+    def ci009(files):
+        with tempfile.TemporaryDirectory() as tmp:
+            wfs = pathlib.Path(tmp) / ".github" / "workflows"
+            wfs.mkdir(parents=True)
+            for name, body in files.items():
+                (wfs / name).write_text(body, encoding="utf-8")
+            return {f.severity for f in C.run(pathlib.Path(tmp)) if f.rule == "CI009"}
+    caller = ("on:\n  workflow_run:\n    workflows: [{up}]\n"
+              "permissions: {{contents: read}}\njobs:\n  j:\n"
+              "    uses: other-org/repo/.github/workflows/x.yml@main\n    secrets: inherit\n")
+    check("two workflows sharing a name share their triggers",
+          ci009({"a.yml": "name: Upstream\non: pull_request\njobs: {}\n",
+                 "b.yml": "name: Upstream\non: {schedule: [{cron: '0 5 * * *'}]}\njobs: {}\n",
+                 "c.yml": caller.format(up="Upstream")}), {"high"})
+    check("an unnamed workflow is named by its path, as GitHub names it",
+          ci009({"up.yml": "on: {schedule: [{cron: '0 5 * * *'}]}\njobs: {}\n",
+                 "c.yml": caller.format(up=".github/workflows/up.yml")}), {"medium"})
+
+    # The CI000 snippet held the parser's line and column, so its fingerprint
+    # changed with every edit above the error.
+    def ci000(prefix):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _wf = _workflow_repo(tmp, prefix + "on: push\njobs: [\n")
+            return [f.fingerprint for f in C.run(root) if f.rule == "CI000"]
+    check("a parse failure keeps its fingerprint when lines are added above it",
+          ci000(""), ci000("# a comment\n\n"))
+
+    # .git is a file in a worktree, so .git/shallow was never there to find.
+    with tempfile.TemporaryDirectory() as tmp:
+        src, shallow = pathlib.Path(tmp) / "src", pathlib.Path(tmp) / "shallow"
+        git = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        src.mkdir()
+        subprocess.run([*git, "init", "-q"], cwd=src, check=True)
+        for n in "12":
+            (src / "f").write_text(n, encoding="utf-8")
+            subprocess.run([*git, "commit", "-qam", n] if n == "2" else [*git, "add", "f"],
+                           cwd=src, check=True)
+            if n == "1":
+                subprocess.run([*git, "commit", "-qm", n], cwd=src, check=True)
+        subprocess.run(["git", "clone", "-q", "--depth", "1", src.as_uri(), str(shallow)], check=True)
+        subprocess.run([*git, "worktree", "add", "-q", str(pathlib.Path(tmp) / "wt")],
+                       cwd=shallow, check=True)
+        check("a full clone's history is complete", secrets.complete(src, True, None), True)
+        check("a shallow clone's is not", secrets.complete(shallow, True, None), False)
+        check("nor a worktree of one", secrets.complete(pathlib.Path(tmp) / "wt", True, None), False)
+
+    # DRILL014: a job's check name, with expressions, matrix legs and callers.
+    for job, checks, want in (
+            ("Test ${{ matrix.os }}", ["Test ubuntu-latest"], True),
+            ("${{ matrix.os }} security", ["ubuntu-latest security"], True),
+            ("scan", ["scan (ubuntu-latest, 3.13)"], True),
+            ("security", ["security / carabiner"], True),
+            ("T ${{ matrix.os }}", ["Totally unrelated"], False),
+            ("lint", ["lint-docs"], False)):
+        check(f"{job!r} is required by {checks}: {want}", drill._required(job, checks), want)
+
+    # A job that calls a local reusable workflow running carabiner is a
+    # security job too; its checks are named `caller / inner`.
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, "on: pull_request\njobs:\n  sec:\n"
+                                        "    uses: ./.github/workflows/scan.yml\n")
+        (root / ".github" / "workflows" / "scan.yml").write_text(
+            "on: workflow_call\njobs:\n  carabiner:\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: carabiner scan --all\n", encoding="utf-8")
+        check("the calling job is found", _github.security_jobs(root), {"sec", "carabiner"})
+
+
 def test_an_unreadable_baseline_is_an_error_not_an_empty_one():
     """Read as empty, a broken baseline fails every build; read as anything
     else it can hide a finding. Either way the answer is to say so."""
@@ -2521,7 +2594,7 @@ def main():
     # A floor, not a target. Three separate edits in one session silently
     # deleted whole blocks of tests by replacing a range that spanned them;
     # each time the suite went green with fewer tests and said nothing.
-    FLOOR = 100
+    FLOOR = 104
     if len(tests) < FLOOR:
         raise SystemExit(f"test suite shrank: {len(tests)} < {FLOOR}. "
                          "An edit probably deleted tests -- check git diff.")

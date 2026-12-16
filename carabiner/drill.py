@@ -338,11 +338,11 @@ def github_controls(root: pathlib.Path) -> list[Finding]:
 def _required(job: str, checks: list[str]) -> bool:
     """Is one of these required checks this job's? GitHub names a job's check
     after it, adds ` (os, version)` for each leg of a matrix and ` / inner` for
-    the jobs of a workflow it calls. A name holding an expression is matched
-    on the text before it."""
-    head = job.split("${{")[0] if "${{" in job else None
-    return any(c == job or c.startswith((f"{job} (", f"{job} / "))
-               or (head and c.startswith(head)) for c in checks)
+    the jobs of a workflow it calls. An expression in the name stands for
+    whatever text it rendered to."""
+    name = ".+".join(re.escape(part) for part in re.split(r"\$\{\{.*?\}\}", job))
+    pattern = re.compile(rf"{name}(?: \(.*\)| / .*)?", re.S)
+    return any(pattern.fullmatch(c) for c in checks)
 
 
 def branch_policy(prot: dict | None, rules: list) -> dict | None:

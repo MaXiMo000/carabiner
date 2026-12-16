@@ -16,6 +16,7 @@ import dataclasses
 import json
 import pathlib
 import shutil
+import subprocess
 import tempfile
 
 from . import _tool
@@ -193,12 +194,23 @@ def _has_history(root: pathlib.Path) -> bool:
     return (root / ".git").exists()
 
 
+def _shallow(root: pathlib.Path) -> bool:
+    """Asked of git, not read from .git/shallow: in a worktree .git is a file.
+    Any answer but a plain no counts as shallow."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=root,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return r.stdout.strip() != "false"
+
+
 def complete(root: pathlib.Path, full: bool, changed: set[str] | None) -> bool:
     """Only a full scan of a whole clone sees every secret it could report:
     without --all no history is read, --diff reads only staged lines, and a
     shallow clone holds only the newest commits."""
-    return (full and changed is None and _has_history(root)
-            and not (root / ".git" / "shallow").exists())
+    return full and changed is None and _has_history(root) and not _shallow(root)
 
 
 def run(root: pathlib.Path, full: bool = False,
