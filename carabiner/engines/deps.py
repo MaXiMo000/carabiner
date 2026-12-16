@@ -118,8 +118,8 @@ def _severity(vuln: dict, group_max: str | None) -> str:
         return _OSV_SEVERITY[named]
     # CVSS base score -> the usual buckets.
     try:
-        score = float(group_max)
-    except (TypeError, ValueError):
+        score = float(str(group_max))  # None and "" both fail here, as they should
+    except ValueError:
         # A known advisory with no score attached is not "low". Unknown is not
         # the same as harmless, and defaulting down is how real CVEs get muted.
         return "high"
@@ -172,7 +172,7 @@ def _parse(payload: dict, root: pathlib.Path) -> list[Finding]:
                 if not isinstance(vuln, dict):
                     continue
                 raw_id = vuln.get("id") or "UNKNOWN"
-                vid = canonical_id(raw_id, vuln.get("aliases"))
+                vid = canonical_id(raw_id, vuln.get("aliases") or [])
                 out.append(Finding(
                     engine="deps", rule=f"DEP-{vid}",
                     severity=_severity(vuln, worst.get(raw_id)), path=src,

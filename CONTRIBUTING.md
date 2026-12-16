@@ -7,14 +7,15 @@ Bug reports and pull requests are welcome.
 ```bash
 git clone https://github.com/MaXiMo000/carabiner
 cd carabiner
-python -m pip install -e . ruff==0.16.8 jsonschema
+python -m pip install -e . ruff==0.16.8 pyright==1.1.414 jsonschema "coverage[toml]"
 ```
 
 ## Before opening a pull request
 
 ```bash
 ruff check .
-python tests/test_carabiner.py
+pyright
+coverage run tests/test_carabiner.py && coverage report
 ```
 
 The suite is a script, not a pytest module: each check records its failure

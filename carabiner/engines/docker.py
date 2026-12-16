@@ -159,15 +159,15 @@ def run(root: pathlib.Path, full: bool = False,
                                 "mount (--mount=type=secret), never ARG or ENV",
                             snippet=f"{verb} {key}=..."))
             elif verb == "RUN":
-                if _PIPE_TO_SHELL.search(rest):
+                if pipe := _PIPE_TO_SHELL.search(rest):
                     out.append(Finding(
                         "docker", "DOCK004", "medium", rel, line=lineno,
                         message="a remote script is piped straight into a shell "
                                 "-- whatever that URL serves at build time runs "
                                 "with full rights inside your image",
                         fix="download to a file, verify a checksum, then execute",
-                        snippet=_PIPE_TO_SHELL.search(rest).group(0)[:60]))
-                if _TLS_OFF.search(rest):
+                        snippet=pipe.group(0)[:60]))
+                if tls := _TLS_OFF.search(rest):
                     out.append(Finding(
                         "docker", "DOCK005", "high", rel, line=lineno,
                         message="certificate verification is disabled during the "
@@ -175,7 +175,7 @@ def run(root: pathlib.Path, full: bool = False,
                                 "what you install",
                         fix="fix the trust store instead; a build that needs "
                             "--insecure is installing something unverified",
-                        snippet=_TLS_OFF.search(rest).group(0)[:40]))
+                        snippet=tls.group(0)[:40]))
 
         # Only the final stage ships. Earlier build stages running as root is
         # normal and flagging them would be noise.

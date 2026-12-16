@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
+from typing import Any
 
 from .finding import Finding
 
@@ -124,7 +125,7 @@ def origin_slug(root: pathlib.Path) -> str | None:
     return m.group(1) if m else None
 
 
-def _get(path: str, token: str):
+def _get(path: str, token: str) -> tuple[Any, str | None]:
     """-> (payload, error). Never raises; an unreachable API is 'unverified'."""
     req = urllib.request.Request(  # noqa: S310 - fixed https API
         f"{API}{path}",
