@@ -18,7 +18,7 @@ import re
 import yaml
 
 from .. import drill
-from ..finding import Finding
+from ..finding import Finding, rank
 
 WORKFLOWS = ".github/workflows"
 
@@ -133,12 +133,24 @@ _ANON = (
 _INJECTABLE = re.compile(
     "|".join(re.escape(x) for x in _ANON).replace(r"\.", r"\s*\.\s*"), re.I)
 
-# Free-form, but only from someone who can already trigger or call the
-# workflow, or call the action. Real, and a lower bar to reach than the list
-# above -- reported one level down. `inputs.x` is today's spelling of
-# `github.event.inputs.x`; only read inside an expression, because outside one
-# `inputs.json` is a file name.
+# Only what an expression can emit is interpolated. A context tested by
+# startsWith() or compared with == decides a boolean and never reaches the
+# command line: spring-boot runs `${{ !startsWith(github.event.head_commit.message,
+# 'Next development version') && 'build' || '' }}`, which emits 'build' or
+# nothing. Outside ${{ }} nothing is interpolated at all.
 _EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+_TESTED = re.compile(r"\b(?:startsWith|endsWith|contains)\s*\([^()]*\)", re.I)
+_COMPARED = re.compile(r"[\w.\[\]*'\"-]+\s*(?:==|!=|<=|>=|<|>)\s*[\w.\[\]*'\"-]+")
+
+
+def _emitted(text: str) -> str:
+    """The parts of `text`'s expressions whose value can be interpolated."""
+    return " ".join(_COMPARED.sub(" ", _TESTED.sub(" ", e)) for e in _EXPRESSION.findall(text))
+
+
+# Free-form, but only from someone who can already trigger or call the
+# workflow, or call the action -- reported lower than the list above.
+# `inputs.x` is today's spelling of `github.event.inputs.x`.
 _INPUT = re.compile(r"(?:github\.event\.|(?<![\w.]))inputs\.([A-Za-z0-9_-]+)", re.I)
 
 # GitHub rejects a dispatch whose value is not one of a `choice` input's
@@ -148,16 +160,31 @@ _INPUT = re.compile(r"(?:github\.event\.|(?<![\w.]))inputs\.([A-Za-z0-9_-]+)", r
 _CONSTRAINED_INPUTS = {"choice", "boolean", "number", "environment"}
 
 
-def _free_text_input(doc: dict, name: str) -> bool:
+def _input_severity(doc: dict, name: str) -> str | None:
+    """How much an interpolated input is worth reporting, or None when its
+    type cannot carry text.
+
+    A workflow_dispatch input is typed by whoever runs the workflow, someone
+    who can already trigger it: medium. A workflow_call input is whatever the
+    calling workflow passes, and matters only if a caller passes text an
+    outsider wrote: low, listed but not failing the build. An input declared
+    nowhere could come from anywhere, and unknown is not safe: medium.
+    """
     raw = doc.get("on", doc.get(True))
-    for event in ("workflow_dispatch", "workflow_call"):
+    levels = []
+    for event, level in (("workflow_dispatch", "medium"), ("workflow_call", "low")):
         trigger = raw.get(event) if isinstance(raw, dict) else None
         inputs = trigger.get("inputs") if isinstance(trigger, dict) else None
-        spec = inputs.get(name) if isinstance(inputs, dict) else None
-        if isinstance(spec, dict) and str(spec.get("type", "")).lower() in _CONSTRAINED_INPUTS:
-            return False
-    # Undeclared, or declared without a constraining type: free text.
-    return True
+        if not isinstance(inputs, dict) or name not in inputs:
+            continue
+        spec = inputs[name]
+        free = not (isinstance(spec, dict)
+                    and str(spec.get("type", "")).lower() in _CONSTRAINED_INPUTS)
+        levels.append(level if free else None)
+    if not levels:
+        return "medium"
+    found = [lvl for lvl in levels if lvl]
+    return max(found, key=rank) if found else None
 
 
 def action_files(root: pathlib.Path) -> list[pathlib.Path]:
@@ -294,10 +321,13 @@ _LOCAL = ("./", "$/")
 
 
 def _untrusted_ref(ref: str) -> bool:
-    """A checkout `ref:` that names the contributor's code. With no `ref:`,
-    pull_request_target and workflow_run check out the base repository's own
-    default branch -- trusted code, which fastapi's docs deploy relies on."""
-    return "github.event.pull_request" in ref or "head" in ref.lower() or "refs/pull/" in ref
+    """A checkout `ref:` that names the contributor's code: a pull request's
+    head or merge commit, or a refs/pull/ ref. With no `ref:`, or a branch of
+    the base repository like `refs/heads/main`, pull_request_target and
+    workflow_run check out trusted code -- fastapi's docs deploy relies on the
+    first, discourse's security backports on the second."""
+    expressions = " ".join(_EXPRESSION.findall(ref)).lower()
+    return "refs/pull/" in ref or "head" in expressions or "merge_commit" in expressions
 
 
 def _pr_head_checkout(doc: dict, rel: str, risky: bool) -> list[Finding]:
@@ -470,14 +500,15 @@ def _sinks(step: dict):
         yield "actions/github-script's `script:`", str((step.get("with") or {}).get("script", ""))
 
 
-def _injections(steps, rel: str, free_text) -> list[Finding]:
+def _injections(steps, rel: str, input_severity) -> list[Finding]:
     """CI002 -- script injection. The PR title becomes shell. `steps` holds
-    (where, step) pairs; `free_text(name)` says whether an input can carry
-    arbitrary text."""
+    (where, step) pairs; `input_severity(name)` rates an interpolated input,
+    None when it cannot carry text."""
     out = []
     for where, step in steps:
         for what, text in _sinks(step):
-            m = _INJECTABLE.search(text)
+            emitted = _emitted(text)
+            m = _INJECTABLE.search(emitted)
             if m:
                 out.append(Finding(
                     "ci", "CI002", "high", rel,
@@ -488,16 +519,19 @@ def _injections(steps, rel: str, free_text) -> list[Finding]:
                         "the script; the value is then data, not code",
                     snippet=m.group(0)))
                 continue
-            free = [m for e in _EXPRESSION.finditer(text) for m in _INPUT.finditer(e.group(1))
-                    if free_text(m.group(1))]
-            if free:
+            rated = [(sev, m) for m in _INPUT.finditer(emitted)
+                     if (sev := input_severity(m.group(1)))]
+            if rated:
+                sev, m = max(rated, key=lambda r: rank(r[0]))
                 out.append(Finding(
-                    "ci", "CI002", "medium", rel,
-                    f"{where} interpolates the input '{free[0].group(1)}' into "
-                    f"{what} -- free-form text, though only from someone who can "
-                    "already trigger or call it",
+                    "ci", "CI002", sev, rel,
+                    f"{where} interpolates the input '{m.group(1)}' into {what} -- "
+                    + ("free-form text, though it takes someone who can already "
+                       "trigger the workflow" if sev == "medium" else
+                       "it holds whatever the caller passes, and runs as code if a "
+                       "caller passes text an outsider wrote, such as a PR title"),
                     fix="pass it through `env:` and reference \"$VAR\" quoted",
-                    snippet=free[0].group(0)))
+                    snippet=m.group(0)))
     return out
 
 
@@ -579,7 +613,7 @@ def run(root: pathlib.Path) -> list[Finding]:
         out += _untrusted_trigger_jobs(doc, rel, risky)
         out += _inherited_secrets(doc, rel, risky)
         steps = [(f"job '{name}'", step) for name, _job, step in _steps(doc)]
-        out += _injections(steps, rel, functools.partial(_free_text_input, doc))
+        out += _injections(steps, rel, functools.partial(_input_severity, doc))
         refs = [("action", str(step.get("uses", ""))) for _where, step in steps]
         refs += [("reusable workflow", str(job.get("uses", "")))
                  for job in _jobs(doc).values() if isinstance(job, dict)]
@@ -595,6 +629,7 @@ def run(root: pathlib.Path) -> list[Finding]:
                                snippet=str(e)[:120]))
             continue
         # An action's inputs are whatever its caller passes, a PR title included.
-        out += _injections([("the action", step) for step in action_steps], rel, lambda _name: True)
+        out += _injections([("the action", step) for step in action_steps], rel,
+                           lambda _name: "low")
         out += _unpinned([("action", str(step.get("uses", ""))) for step in action_steps], rel, own)
     return out

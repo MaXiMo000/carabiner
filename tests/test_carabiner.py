@@ -1714,7 +1714,7 @@ def test_composite_actions_are_scanned():
               "    - run: echo \"${{ inputs.who }}\"\n      shell: bash\n"
               "    - run: echo \"$WHO\"\n      shell: bash\n      env: {WHO: '${{ inputs.who }}'}\n")
     want = [("CI002", "high", "github.event.issue.title"),
-            ("CI002", "medium", "inputs.who"),
+            ("CI002", "low", "inputs.who"),
             ("CI003", "medium", "vendor/setup@main")]
     check("a root action.yml, with no workflows at all", _ci_findings({"action.yml": action}), want)
     check("and one under .github/actions",
@@ -1766,6 +1766,57 @@ def test_injection_sources_the_first_version_missed():
                 "      - run: ./release ${{ inputs.kind }} \"${{ inputs.note }}\"\n")
     check("an `inputs.` dispatch input is read like github.event.inputs",
           _ci_findings({".github/workflows/w.yml": dispatch}), [("CI002", "medium", "inputs.note")])
+
+
+def test_false_highs_found_by_the_pinned_benchmark():
+    """Both highs in a hand review of the 40-repository run were wrong.
+    discourse checks out `refs/heads/main` on pull_request_target -- its own
+    branch, in a step named 'Check out trusted scripts from main' -- and the
+    "head" in `refs/heads/` read as a pull request's head: three false highs.
+    spring-boot passes the commit message to startsWith(), and only the
+    boolean decides what reaches the shell."""
+    trusted = ("on: pull_request_target\npermissions: {contents: read}\njobs:\n  backport:\n"
+               "    runs-on: ubuntu-latest\n    steps:\n"
+               f"      - uses: actions/checkout{_SHA_REF}\n"
+               "        with:\n          ref: refs/heads/main\n"
+               "          token: ${{ secrets.GH_PUSH_TOKEN }}\n"
+               "      - run: ruby script/run.rb\n")
+    check("a branch of the base repository is trusted code",
+          _ci_findings({".github/workflows/w.yml": trusted}), [])
+    check("a pull request's merge commit is not",
+          [r for r, _s, _n in _ci_findings({".github/workflows/w.yml": trusted.replace(
+              "refs/heads/main", "${{ github.event.pull_request.merge_commit_sha }}")})],
+          ["CI001", "CI006", "CI008"])
+
+    def run(expr):
+        return _ci_findings({".github/workflows/w.yml": _WF.format(on="push") +
+                             f"      - run: ./gradlew ${{{{ {expr} }}}}\n"})
+    check("a context tested by startsWith() never reaches the shell",
+          run("!startsWith(github.event.head_commit.message, 'Next development version') "
+              "&& 'build' || ''"), [])
+    check("nor one that is only compared",
+          run("github.event.head_commit.message == 'release' && 'publish' || 'build'"), [])
+    check("but one that is the expression's value still does",
+          run("github.event.head_commit.message != '' && github.event.head_commit.message || 'x'"),
+          [("CI002", "high", "github.event.head_commit.message")])
+    check("and so does one format() puts into a string",
+          run("format('v{0}', github.event.issue.title)"),
+          [("CI002", "high", "github.event.issue.title")])
+
+
+def test_an_input_is_rated_by_who_supplies_it():
+    """A workflow_dispatch input is typed by someone who can already run the
+    workflow: medium, as before. A workflow_call or composite-action input is
+    whatever the caller passes -- a problem only if some caller passes text an
+    outsider wrote -- so it is listed at low and does not fail the build."""
+    def wf(trigger):
+        return _ci_findings({".github/workflows/w.yml":
+                             f"on:\n  {trigger}:\n    inputs:\n      note: {{type: string}}\n"
+                             "permissions: {contents: read}\njobs:\n  j:\n"
+                             "    runs-on: ubuntu-latest\n    steps:\n"
+                             "      - run: echo \"${{ inputs.note }}\"\n"})
+    check("dispatch", wf("workflow_dispatch"), [("CI002", "medium", "inputs.note")])
+    check("call", wf("workflow_call"), [("CI002", "low", "inputs.note")])
 
 
 def test_per_job_permissions_satisfy_ci004():
