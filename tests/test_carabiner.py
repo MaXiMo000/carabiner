@@ -5,6 +5,7 @@ this build exactly as hard as a false negative -- a noisy security tool gets
 disabled, and a disabled tool is worse than no tool at all.
 """
 
+import contextlib
 import json
 import pathlib
 import sys
@@ -846,9 +847,50 @@ def test_drill_never_passes_what_it_could_not_check():
         check("unverified is not silence", api[0].severity, "low")
 
 
+@contextlib.contextmanager
+def _github_api(routes: dict):
+    """A local server answering like api.github.com, with drill.API pointed at
+    it, so the drills go through the real _get. `routes` maps a path to a JSON
+    payload, or to a status code for an answer with no body -- GitHub's own
+    204 among them. Anything else is a 404."""
+    import http.server
+    import threading
+    from unittest import mock
+
+    from carabiner import drill
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            answer = routes.get(self.path, 404)
+            status, body = ((answer, b"") if isinstance(answer, int)
+                            else (200, json.dumps(answer).encode()))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with mock.patch.object(drill, "API", f"http://127.0.0.1:{server.server_address[1]}"):
+            yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# The job DRILL014 looks for: the one that runs carabiner.
+_SECURITY_WORKFLOW = {".github/workflows/security.yml": (
+    "on: pull_request\npermissions: {contents: read}\njobs:\n"
+    "  carabiner:\n    runs-on: ubuntu-latest\n    steps:\n"
+    "      - run: pip install carabiner-sec && carabiner scan --all\n")}
+
+
 def _github_drill(routes: dict, files: dict | None = None) -> dict:
-    """Run the GitHub-API drills against a fake API. `routes` maps an API
-    path to a payload, or to "HTTP 404"-style error text. Returns
+    """Run the GitHub-API drills against _github_api. Returns
     {rule: [finding, ...]}."""
     import os
     import tempfile
@@ -856,25 +898,19 @@ def _github_drill(routes: dict, files: dict | None = None) -> dict:
 
     from carabiner import drill
 
-    def fake_get(path, token):
-        got = routes.get(path, "HTTP 404")
-        return (None, got) if isinstance(got, str) else (got, None)
-
     base = {"/repos/o/r": {"default_branch": "main", "security_and_analysis": {
                 "secret_scanning": {"status": "enabled"},
                 "secret_scanning_push_protection": {"status": "enabled"}}},
             "/repos/o/r/actions/permissions/workflow": {
                 "default_workflow_permissions": "read", "can_approve_pull_request_reviews": False},
-            "/repos/o/r/vulnerability-alerts": "HTTP 204",
+            "/repos/o/r/vulnerability-alerts": 204,
             "/repos/o/r/code-scanning/analyses?per_page=1": [],
             "/repos/o/r/rules/branches/main": []}
-    routes = {**base, **routes}
-    with tempfile.TemporaryDirectory() as tmp, \
-            mock.patch.object(drill, "_get", fake_get), \
+    with tempfile.TemporaryDirectory() as tmp, _github_api({**base, **routes}), \
             mock.patch.object(drill, "origin_slug", lambda root: "o/r"), \
             mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t"}):
         root = pathlib.Path(tmp)
-        for name, text in (files or {}).items():
+        for name, text in {**_SECURITY_WORKFLOW, **(files or {})}.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(text, encoding="utf-8")
         found = drill.github_controls(root)
@@ -949,6 +985,48 @@ def test_drill_codeowners_that_does_not_gate():
                          "/repos/o/r/codeowners/errors": {"errors": []}},
                         files={"CODEOWNERS": "* @org/security\n"})
     check("a valid, enforced CODEOWNERS is fine", sorted(got), [])
+
+
+def test_drill_dependabot_alerts_on_is_a_pass():
+    """GitHub answers 204 with an empty body when Dependabot alerts are on, and
+    _get parsed that body as JSON, so DRILL017 reported 'could NOT be verified'
+    on every repository that had them on. The old test mocked _get returning
+    "HTTP 204", which the real _get never returns, so it agreed with itself."""
+    good = {"/repos/o/r/branches/main/protection": _GOOD_PROTECTION}
+    check("alerts on (204, empty body) is a pass", _github_drill(good).get("DRILL017"), None)
+    got = _github_drill({**good, "/repos/o/r/vulnerability-alerts": 404})
+    check("alerts off (404) is reported", [f.severity for f in got.get("DRILL017", [])], ["medium"])
+    got = _github_drill({**good, "/repos/o/r/vulnerability-alerts": 500})
+    check("any other answer is unverified, not a pass",
+          ["could NOT be verified" in f.message for f in got.get("DRILL017", [])], [True])
+
+
+def test_drill_requires_the_security_job_not_any_check():
+    """DRILL014 passed as soon as any status check was required -- a lint job
+    would do -- while the README promises the security workflow itself is a
+    required check. The job that runs carabiner has to be one of them."""
+    lint_only = {**_GOOD_PROTECTION, "required_status_checks": {"contexts": ["lint"]}}
+    got = _github_drill({"/repos/o/r/branches/main/protection": lint_only})
+    check("another required check is not enough", sorted(got), ["DRILL014"])
+    check("and the finding names the job to require",
+          ["'carabiner'" in f.message for f in got.get("DRILL014", [])], [True])
+
+    matrix = {**_GOOD_PROTECTION, "required_status_checks": {
+        "checks": [{"context": "Security scan (ubuntu-latest)"}]}}
+    named = {".github/workflows/security.yml": (
+        "on: push\njobs:\n  scan:\n    name: Security scan\n"
+        "    strategy: {matrix: {os: [ubuntu-latest]}}\n    runs-on: ${{ matrix.os }}\n"
+        "    steps:\n      - uses: MaXiMo000/carabiner@v1\n")}
+    check("a required leg of the job's matrix counts, under its display name",
+          sorted(_github_drill({"/repos/o/r/branches/main/protection": matrix}, named)), [])
+
+    no_job = {".github/workflows/security.yml": (
+        "on: push\njobs:\n  lint:\n    runs-on: ubuntu-latest\n"
+        "    steps:\n      - run: ruff check .\n")}
+    got = _github_drill({"/repos/o/r/branches/main/protection": lint_only}, no_job)
+    check("with no job running carabiner, the gate is unverified, not passed",
+          [(f.severity, "could NOT be verified" in f.message) for f in got.get("DRILL014", [])],
+          [("low", True)])
 
 
 def test_drill_secret_scanning_off():

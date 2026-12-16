@@ -79,7 +79,7 @@ $ carabiner drill
 | DRILL011 / 024 | secret scanning and its push protection are really on |
 | DRILL012 | the default workflow token is read-only |
 | DRILL023 | workflows can't approve pull requests (which would let a bot satisfy a required review) |
-| DRILL013 / 014 | the default branch is protected -- by a classic rule *or* a ruleset -- and a status check is required |
+| DRILL013 / 014 | the default branch is protected -- by a classic rule *or* a ruleset -- and the job that runs carabiner is one of its required checks |
 | DRILL019 / 020 | a pull request is required, with at least one approval |
 | DRILL015 / 016 | no force pushes, and no admin bypass |
 | DRILL021 / 022 | CODEOWNERS has no lines GitHub silently ignores, and code-owner review is actually required |

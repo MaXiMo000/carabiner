@@ -171,17 +171,40 @@ _OUTSIDER_EVENTS = {"pull_request", "pull_request_target", "pull_request_review"
                     "discussion", "discussion_comment", "fork", "watch"}
 
 
+def _workflows(root: pathlib.Path):
+    """(path, parsed document, or the YAMLError) for every workflow file."""
+    for wf in sorted((root / WORKFLOWS).glob("*.y*ml")):
+        try:
+            yield wf, yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
+        except yaml.YAMLError as e:
+            yield wf, e
+
+
+def _jobs(doc) -> dict:
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    return jobs if isinstance(jobs, dict) else {}
+
+
 def _workflow_triggers(root: pathlib.Path) -> dict[str, set[str]]:
     """{workflow name: its triggers} for every workflow in the repository."""
-    found = {}
-    for wf in (root / WORKFLOWS).glob("*.y*ml"):
-        try:
-            doc = yaml.safe_load(wf.read_text(encoding="utf-8", errors="replace"))
-        except yaml.YAMLError:
-            continue
-        if isinstance(doc, dict):
-            found[str(doc.get("name") or wf.name)] = _triggers(doc)
-    return found
+    return {str(doc.get("name") or wf.name): _triggers(doc)
+            for wf, doc in _workflows(root) if isinstance(doc, dict)}
+
+
+# A step that runs carabiner: its Action, its CLI, or its container image.
+_RUNS_CARABINER = re.compile(r"/carabiner@|\bcarabiner(?:\.cli|:[\w.-]+)?\s+scan\b", re.I)
+
+
+def security_jobs(root: pathlib.Path) -> set[str]:
+    """Check names of the workflow jobs that run carabiner: a job's `name:`,
+    else its id, which is what GitHub calls its check. Read by DRILL014, which
+    proves that check is required rather than merely present."""
+    return {str(job.get("name") or job_id)
+            for _wf, doc in _workflows(root)
+            for job_id, job in _jobs(doc).items()
+            if isinstance(job, dict) and any(
+                _RUNS_CARABINER.search(f"{s.get('uses', '')} {s.get('run', '')}")
+                for s in job.get("steps") or [] if isinstance(s, dict))}
 
 
 def _untrusted_upstream(doc: dict, upstream: dict[str, set[str]]) -> bool:
