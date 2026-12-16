@@ -168,7 +168,7 @@ steps:
   - uses: actions/checkout@v4
     with:
       fetch-depth: 0   # --all reads secrets from the whole history
-  - uses: MaXiMo000/carabiner@v0.4.1
+  - uses: MaXiMo000/carabiner@v0.5.0
   - uses: github/codeql-action/upload-sarif@v3
     with:
       sarif_file: carabiner.sarif
@@ -202,7 +202,7 @@ hand-checked field names, for the same reason the SARIF output is.
 ## Anywhere else — GitLab CI, Jenkins, CircleCI
 
 ```bash
-docker run --rm -v "$PWD:/repo:ro" ghcr.io/maximo000/carabiner:0.4.1 scan --all
+docker run --rm -v "$PWD:/repo:ro" ghcr.io/maximo000/carabiner:0.5.0 scan --all
 ```
 
 The image bundles gitleaks and osv-scanner, runs as a non-root user, pins its
@@ -215,7 +215,7 @@ directory git inside the image is told to trust.
 ```yaml
 repos:
   - repo: https://github.com/MaXiMo000/carabiner
-    rev: v0.4.1
+    rev: v0.5.0
     hooks:
       - id: carabiner
 ```

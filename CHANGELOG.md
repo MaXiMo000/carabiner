@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.0 - 2026-12-16
+
+- `lock` replaces only what it scanned. A plain `lock` keeps the dependency
+  and history-secret findings only `--all` can see, `lock --engine X` leaves
+  other engines' findings alone, and a check that failed is never accepted.
+  `debt` and the scan report count only scanned findings as fixed.
+- Repeats count: a second copy of an accepted finding, such as the same
+  injection in a new job, is new. Baselines move to format 2. A format 1
+  baseline still works as written; `carabiner lock --all` upgrades it.
+- Working-tree secrets are reported by repository-relative path, so their
+  baseline entries match on every machine.
+- An unreadable baseline, or one from a newer carabiner, is an error.
+- DRILL017 passes when Dependabot alerts are on. DRILL014 requires the job
+  that runs carabiner to be a required check, not just any check.
+- Composite actions are scanned, reusable workflows must be pinned, and
+  script injection is caught in `github-script`, in a `workflow_run`'s
+  branch name and through inputs, each input rated by who supplies it.
+- CI004 no longer fires when every job sets its own `permissions:`. Two
+  false highs are fixed: checking out `refs/heads/<branch>`, and a context
+  only tested by `startsWith()` or compared.
+- Subcommands with their own options, `--version`, and `--json` for `drill`,
+  `debt` and `lock`. Options now come after the command.
+- The pre-commit hook scans only what the commit touches.
+- The container image trusts only `/repo` for git.
+- pyright, branch coverage and the schema tests run in CI, and a pinned
+  benchmark stands behind the README's accuracy numbers.
+
 ## 0.4.1 - 2026-10-16
 
 - Documentation: a demo of real output at the top of the README, a security policy, a changelog, and issue templates.
