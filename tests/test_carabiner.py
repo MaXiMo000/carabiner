@@ -2196,6 +2196,85 @@ def test_help_text_is_not_bare():
     check("lists the commands with what they're for", "ratchet" in text, True)
 
 
+def _exit_code(argv):
+    """main()'s exit code, argparse's own exits included, with output swallowed."""
+    import contextlib, io
+    from carabiner import cli
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            return cli.main(argv)
+        except SystemExit as e:
+            return e.code
+
+
+def _json_of(argv):
+    """main()'s stdout parsed as JSON, or None if it is not JSON."""
+    import contextlib, io
+    from carabiner import cli
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        cli.main(argv)
+    try:
+        return json.loads(out.getvalue())
+    except ValueError:
+        return None
+
+
+def test_cli_has_a_version_and_real_subcommands():
+    """One flat parser took every flag for every command: `scan --expires 30`,
+    `lock --sarif x` and `--engine nope` all ran, and the flag did nothing --
+    an unknown engine name scanned nothing and reported a clean repo."""
+    import contextlib, io, tempfile
+    from carabiner import __version__, cli
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            cli.main(["--version"])
+        except SystemExit:
+            pass
+    check("--version prints the version", out.getvalue().strip(), f"carabiner {__version__}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for argv in (["scan", "--expires", "30"], ["lock", "--sarif", "x.sarif"],
+                     ["drill", "--diff"], ["debt", "--fail-on", "low"],
+                     ["scan", "--engine", "nope"], ["scan", "--fail-on", "severe"],
+                     ["lock", "--expires", "0"]):
+            check(f"`{' '.join(argv)}` is refused", _exit_code([*argv, "--root", tmp]), 2)
+        check("and nothing was written while refusing",
+              (pathlib.Path(tmp) / baseline.BASELINE_PATH).exists(), False)
+
+
+def test_every_command_that_reports_can_report_json():
+    """--json was accepted by drill, debt and lock and ignored: they printed
+    their human text, which a script then failed to parse. scan's own JSON
+    broke too as soon as --sarif added a 'wrote ...' line in front of it."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _dep, _hist = _adopted_repo(tmp)
+        lock = _json_of(["lock", "--root", str(root), "--json"]) or {}
+        check("lock says what it accepted and what it kept",
+              (lock.get("accepted"), lock.get("kept")),
+              (len(baseline.load(root)), ["deps", "secrets"]))
+        debt = _json_of(["debt", "--root", str(root), "--json"]) or {}
+        check("debt lists every accepted entry",
+              sorted(e["fingerprint"] for e in debt.get("accepted", [])), sorted(baseline.load(root)))
+        drill = _json_of(["drill", "--root", str(root), "--offline", "--json"]) or {}
+        check("drill lists its findings",
+              "DRILL010" in [f["rule"] for f in drill.get("findings", [])], True)
+        scan = _json_of(["scan", "--root", str(root), "--json",
+                         "--sarif", str(pathlib.Path(tmp) / "c.sarif")]) or {}
+        check("scan's JSON stays parseable next to --sarif", scan.get("new"), [])
+
+
+def test_published_pre_commit_hook_scans_only_the_diff():
+    """The published hook scanned the whole tree on every commit. A pre-commit
+    hook that costs seconds gets uninstalled; --diff reads what the commit
+    touches."""
+    import yaml
+    root = pathlib.Path(__file__).resolve().parents[1]
+    hooks = yaml.safe_load((root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
+    check("the published hook passes --diff", [h["entry"] for h in hooks], ["carabiner scan --diff"])
+
+
 def test_finding_schema_is_valid_and_matches_a_real_finding():
     """schema/finding.schema.json is the published, versioned contract for
     --json output -- the same kind of composition invariant's `receipt` check

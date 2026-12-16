@@ -110,13 +110,17 @@ assert on it from another.
 ```bash
 carabiner init          # detect, configure, ratchet. Once per repo.
 carabiner scan          # what is new. Pre-commit and CI.
-carabiner scan --diff   # only what this commit touches. The pre-commit path.
+carabiner scan --diff   # only what this commit touches. The pre-commit hook.
 carabiner scan --all    # every engine, whole history. CI cadence.
 carabiner drill         # prove the controls fire. After init, and weekly.
 carabiner scan --info   # also list informational findings (hidden by default).
 carabiner debt          # what you carry, since when, and what is overdue.
 carabiner lock --expires 90   # accept it, but only for 90 days.
+carabiner --version
 ```
+
+Each command takes only its own options (`carabiner <command> --help`), and
+`scan`, `drill`, `lock`, `debt` and `fix` all take `--json` for scripts.
 
 `init` prints every file it will write before writing it, and `--dry-run` writes
 nothing. A security tool that silently rewrites your config has no business
@@ -217,7 +221,9 @@ repos:
       - id: carabiner
 ```
 
-The fast path measured **0.41s–0.83s** across ten well-known repositories
+The hook runs `carabiner scan --diff`: only the files the commit touches, and
+gitleaks' own staged-changes mode for secrets. The whole-tree fast path measured
+**0.41s–0.83s** across ten well-known repositories
 (requests, flask, fastapi, express, axios, prettier, gin, ripgrep, bat) and
 **2.3s** on a 302MB monorepo (next.js). Anything slower gets uninstalled from
 pre-commit inside a week, which is why `deps` runs only under `--all`: its OSV

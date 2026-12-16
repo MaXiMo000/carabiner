@@ -7,15 +7,20 @@ Bug reports and pull requests are welcome.
 ```bash
 git clone https://github.com/MaXiMo000/carabiner
 cd carabiner
-python -m pip install -e . pytest ruff==0.16.8
+python -m pip install -e . ruff==0.16.8 jsonschema
 ```
 
 ## Before opening a pull request
 
 ```bash
 ruff check .
-python -m pytest
+python tests/test_carabiner.py
 ```
+
+The suite is a script, not a pytest module: each check records its failure
+and the run fails at the end, so run it directly. `jsonschema` enables the
+schema test; the gitleaks and osv-scanner tests run when those tools are on
+PATH and skip themselves otherwise.
 
 - Keep changes focused: one fix or feature per pull request.
 - Add a test that fails without your change.
