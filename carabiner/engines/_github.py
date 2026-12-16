@@ -1,4 +1,5 @@
-"""GitHub Actions workflow security. Native -- this is our own code.
+"""GitHub Actions security: workflows and composite actions. Native -- this
+is our own code.
 
 Workflows are the most commonly exploited and least commonly scanned part of a
 modern repo, and they are plain YAML, so there is no excuse for wrapping
@@ -120,14 +121,25 @@ _ANON = (
     "github.event.head_commit.message", "github.event.head_commit.author.name",
     "github.event.head_commit.author.email",
     "github.event.pages", "github.head_ref",
+    # A workflow_run carries the triggering run's branch and commit, which a
+    # fork's pull request chooses.
+    "github.event.workflow_run.head_branch", "github.event.workflow_run.display_title",
+    "github.event.workflow_run.head_commit.message",
+    "github.event.workflow_run.head_commit.author.name",
+    "github.event.workflow_run.head_commit.author.email",
+    "github.event.workflow_run.head_repository.description",
 )
-# Free-form, but only from someone who can already trigger the workflow. Real,
-# and a lower bar to reach than the list above -- reported one level down.
-_DISPATCH = "github.event.inputs."
 
 _INJECTABLE = re.compile(
     "|".join(re.escape(x) for x in _ANON).replace(r"\.", r"\s*\.\s*"), re.I)
-_INJECTABLE_DISPATCH = re.compile(re.escape(_DISPATCH), re.I)
+
+# Free-form, but only from someone who can already trigger or call the
+# workflow, or call the action. Real, and a lower bar to reach than the list
+# above -- reported one level down. `inputs.x` is today's spelling of
+# `github.event.inputs.x`; only read inside an expression, because outside one
+# `inputs.json` is a file name.
+_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+_INPUT = re.compile(r"(?:github\.event\.|(?<![\w.]))inputs\.([A-Za-z0-9_-]+)", re.I)
 
 # GitHub rejects a dispatch whose value is not one of a `choice` input's
 # options, and boolean/number/environment inputs cannot carry shell either.
@@ -138,15 +150,27 @@ _CONSTRAINED_INPUTS = {"choice", "boolean", "number", "environment"}
 
 def _free_text_input(doc: dict, name: str) -> bool:
     raw = doc.get("on", doc.get(True))
-    dispatch = raw.get("workflow_dispatch") if isinstance(raw, dict) else None
-    inputs = (dispatch or {}).get("inputs") if isinstance(dispatch, dict) else None
-    spec = (inputs or {}).get(name) if isinstance(inputs, dict) else None
+    for event in ("workflow_dispatch", "workflow_call"):
+        trigger = raw.get(event) if isinstance(raw, dict) else None
+        inputs = trigger.get("inputs") if isinstance(trigger, dict) else None
+        spec = inputs.get(name) if isinstance(inputs, dict) else None
+        if isinstance(spec, dict) and str(spec.get("type", "")).lower() in _CONSTRAINED_INPUTS:
+            return False
     # Undeclared, or declared without a constraining type: free text.
-    return not (isinstance(spec, dict) and str(spec.get("type", "")).lower() in _CONSTRAINED_INPUTS)
+    return True
+
+
+def action_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """Action metadata in this repository: the root action.yml that publishes
+    one, and the local actions under .github/actions. A composite action's
+    steps run inside every workflow that uses it."""
+    found = [p for p in (root / "action.yml", root / "action.yaml") if p.is_file()]
+    actions = root / ".github" / "actions"
+    return found + (sorted(actions.rglob("action.y*ml")) if actions.is_dir() else [])
 
 
 def available(root: pathlib.Path) -> bool:
-    return (root / WORKFLOWS).is_dir()
+    return (root / WORKFLOWS).is_dir() or bool(action_files(root))
 
 
 def _triggers(doc: dict) -> set[str]:
@@ -306,12 +330,18 @@ def _pr_head_checkout(doc: dict, rel: str, risky: bool) -> list[Finding]:
 
 
 def _token_scope(doc: dict, rel: str) -> list[Finding]:
-    """CI004/CI005 -- token blast radius."""
+    """CI004/CI005 -- token blast radius. With no top-level `permissions:`,
+    only the jobs that set none of their own inherit the repository default."""
     if "permissions" not in doc:
+        bare = [n for n, job in _jobs(doc).items()
+                if isinstance(job, dict) and "permissions" not in job]
+        if not bare:
+            return []
         return [Finding(
             "ci", "CI004", "medium", rel,
-            "no top-level `permissions:` -- the workflow inherits the "
-            "repository default, which on older repos is write-all",
+            "no top-level `permissions:`, and job(s) "
+            f"{', '.join(repr(n) for n in bare[:5])} set none of their own -- "
+            "they inherit the repository default, which on older repos is write-all",
             fix="add `permissions: {contents: read}` at the top level and "
                 "widen only the jobs that need it",
             snippet="permissions: <absent>")]
@@ -430,45 +460,58 @@ def _inherited_secrets(doc: dict, rel: str, risky: bool) -> list[Finding]:
     return out
 
 
-def _injections(doc: dict, rel: str) -> list[Finding]:
-    """CI002 -- script injection. The PR title becomes shell."""
+def _sinks(step: dict):
+    """(what, text) for each part of a step that runs as code: `run:`, and
+    actions/github-script's `script:`, which is JavaScript run with the
+    workflow's token."""
+    if "run" in step:
+        yield "a `run:` block", str(step["run"])
+    if str(step.get("uses", "")).startswith("actions/github-script"):
+        yield "actions/github-script's `script:`", str((step.get("with") or {}).get("script", ""))
+
+
+def _injections(steps, rel: str, free_text) -> list[Finding]:
+    """CI002 -- script injection. The PR title becomes shell. `steps` holds
+    (where, step) pairs; `free_text(name)` says whether an input can carry
+    arbitrary text."""
     out = []
-    for job_name, _job, step in _steps(doc):
-        script = str(step.get("run", ""))
-        m = _INJECTABLE.search(script)
-        if m:
-            out.append(Finding(
-                "ci", "CI002", "high", rel,
-                f"job '{job_name}' interpolates attacker-controlled context "
-                "directly into a `run:` block -- a crafted PR title or branch "
-                "name executes as shell on your runner",
-                fix="pass it through `env:` and reference \"$VAR\" quoted in "
-                    "the script; the value is then data, not code",
-                snippet=m.group(0)))
-        elif free := [n for n in re.findall(r"github\.event\.inputs\.([A-Za-z0-9_-]+)", script, re.I)
-                      if _free_text_input(doc, n)]:
-            out.append(Finding(
-                "ci", "CI002", "medium", rel,
-                f"job '{job_name}' interpolates the workflow_dispatch input "
-                f"'{free[0]}' into a `run:` block -- free-form text, though it "
-                "takes someone who can already trigger the workflow",
-                fix="pass it through `env:` and reference \"$VAR\" quoted",
-                snippet=f"github.event.inputs.{free[0]}"))
+    for where, step in steps:
+        for what, text in _sinks(step):
+            m = _INJECTABLE.search(text)
+            if m:
+                out.append(Finding(
+                    "ci", "CI002", "high", rel,
+                    f"{where} interpolates attacker-controlled context directly "
+                    f"into {what} -- a crafted PR title or branch name executes "
+                    "as code on your runner",
+                    fix="pass it through `env:` and reference \"$VAR\" quoted in "
+                        "the script; the value is then data, not code",
+                    snippet=m.group(0)))
+                continue
+            free = [m for e in _EXPRESSION.finditer(text) for m in _INPUT.finditer(e.group(1))
+                    if free_text(m.group(1))]
+            if free:
+                out.append(Finding(
+                    "ci", "CI002", "medium", rel,
+                    f"{where} interpolates the input '{free[0].group(1)}' into "
+                    f"{what} -- free-form text, though only from someone who can "
+                    "already trigger or call it",
+                    fix="pass it through `env:` and reference \"$VAR\" quoted",
+                    snippet=free[0].group(0)))
     return out
 
 
-def _unpinned(doc: dict, rel: str, own) -> list[Finding]:
-    """CI003 -- mutable action references. `own` returns the scanned
-    repository's slug, resolved only once something unpinned is found: a
-    repository that pins everything should not pay for a subprocess to be
-    told so."""
+def _unpinned(refs, rel: str, own) -> list[Finding]:
+    """CI003 -- mutable references to someone else's code. `refs` holds
+    (kind, uses) pairs; `own` returns the scanned repository's slug, resolved
+    only once something unpinned is found: a repository that pins everything
+    should not pay for a subprocess to be told so."""
     out = []
-    # One unpinned action reference is one decision, however many steps use
-    # it: tokio reaches dtolnay/rust-toolchain@stable 34 times in a single
+    # One unpinned reference is one decision, however many steps use it:
+    # tokio reaches dtolnay/rust-toolchain@stable 34 times in a single
     # workflow, and 34 identical findings is a wall, not a report.
     seen: set[str] = set()
-    for _job_name, _job, step in _steps(doc):
-        uses = str(step.get("uses", ""))
+    for kind, uses in refs:
         if not uses or uses in seen or uses.startswith((*_LOCAL, "docker://")):
             continue
         seen.add(uses)
@@ -481,10 +524,17 @@ def _unpinned(doc: dict, rel: str, own) -> list[Finding]:
         sev, why = verdict
         out.append(Finding(
             "ci", "CI003", sev, rel,
-            f"action `{uses}` is not pinned to a commit -- {why}",
+            f"{kind} `{uses}` is not pinned to a commit -- {why}",
             fix="pin to a full 40-character commit SHA and let Dependabot bump it",
             snippet=uses))
     return out
+
+
+def _composite_steps(doc) -> list[dict]:
+    runs = doc.get("runs") if isinstance(doc, dict) else None
+    if not isinstance(runs, dict) or runs.get("using") != "composite":
+        return []
+    return [s for s in runs.get("steps") or [] if isinstance(s, dict)]
 
 
 def _self_hosted(doc: dict, rel: str, risky: bool) -> list[Finding]:
@@ -528,7 +578,23 @@ def run(root: pathlib.Path) -> list[Finding]:
         out += _release_without_release(doc, rel)
         out += _untrusted_trigger_jobs(doc, rel, risky)
         out += _inherited_secrets(doc, rel, risky)
-        out += _injections(doc, rel)
-        out += _unpinned(doc, rel, own)
+        steps = [(f"job '{name}'", step) for name, _job, step in _steps(doc)]
+        out += _injections(steps, rel, functools.partial(_free_text_input, doc))
+        refs = [("action", str(step.get("uses", ""))) for _where, step in steps]
+        refs += [("reusable workflow", str(job.get("uses", "")))
+                 for job in _jobs(doc).values() if isinstance(job, dict)]
+        out += _unpinned(refs, rel, own)
         out += _self_hosted(doc, rel, risky)
+    for path in action_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            action_steps = _composite_steps(yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")))
+        except yaml.YAMLError as e:
+            out.append(Finding("ci", "CI000", "low", rel, "action metadata is not parseable YAML",
+                               fix="fix the syntax; carabiner skipped this file",
+                               snippet=str(e)[:120]))
+            continue
+        # An action's inputs are whatever its caller passes, a PR title included.
+        out += _injections([("the action", step) for step in action_steps], rel, lambda _name: True)
+        out += _unpinned([("action", str(step.get("uses", ""))) for step in action_steps], rel, own)
     return out

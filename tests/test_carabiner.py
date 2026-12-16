@@ -1685,6 +1685,103 @@ def test_untrusted_trigger_family():
                           "      - uses: actions/cache@v4\n"), True)
 
 
+def _ci_findings(files: dict) -> list:
+    """(rule, severity, snippet) for every CI finding in a repo holding `files`."""
+    import tempfile
+    from carabiner.engines import ci as C
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+        return sorted((f.rule, f.severity, f.snippet) for f in C.run(root))
+
+
+_SHA_REF = "@" + "a" * 40
+_WF = "on: {on}\npermissions: {{contents: read}}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+
+
+def test_composite_actions_are_scanned():
+    """`carabiner fix` already pinned the steps of composite actions, but the
+    engine never read action.yml at all: an injection or a moving branch in a
+    composite action -- which runs inside every workflow that uses it -- was
+    invisible, and a repository holding only an action was not scanned."""
+    action = ("name: greet\ninputs:\n  who: {description: x}\n  flag: {description: y}\n"
+              "runs:\n  using: composite\n  steps:\n"
+              "    - uses: vendor/setup@main\n"
+              "    - uses: vendor/setup@main\n"
+              "    - run: echo \"${{ github.event.issue.title }}\"\n      shell: bash\n"
+              "    - run: echo \"${{ inputs.who }}\"\n      shell: bash\n"
+              "    - run: echo \"$WHO\"\n      shell: bash\n      env: {WHO: '${{ inputs.who }}'}\n")
+    want = [("CI002", "high", "github.event.issue.title"),
+            ("CI002", "medium", "inputs.who"),
+            ("CI003", "medium", "vendor/setup@main")]
+    check("a root action.yml, with no workflows at all", _ci_findings({"action.yml": action}), want)
+    check("and one under .github/actions",
+          _ci_findings({".github/actions/greet/action.yaml": action}), want)
+    check("a docker action has no steps to read",
+          _ci_findings({"action.yml": "runs:\n  using: docker\n  image: Dockerfile\n"}), [])
+
+    import tempfile
+    from carabiner import fix
+    with tempfile.TemporaryDirectory() as tmp:
+        (pathlib.Path(tmp) / "action.yml").write_text(action, encoding="utf-8")
+        changes, _ = fix.plan(pathlib.Path(tmp), lambda repo, ref: "b" * 40)
+        check("and `carabiner fix` pins what CI003 reports there",
+              sorted({c["uses"] for c in changes}), ["vendor/setup@main"])
+
+
+def test_reusable_workflows_called_by_jobs_are_pinned():
+    """CI003 read the `uses:` of steps only. A job-level `uses:` runs a whole
+    workflow from another repository, and `@main` there changes tonight."""
+    def calling(uses):
+        return _ci_findings({".github/workflows/w.yml":
+                             f"on: push\npermissions: {{contents: read}}\njobs:\n  j:\n    uses: {uses}\n"})
+    check("a reusable workflow on a moving branch",
+          calling("other-org/repo/.github/workflows/build.yml@main"),
+          [("CI003", "medium", "other-org/repo/.github/workflows/build.yml@main")])
+    check("pinned to a commit is fine",
+          calling("other-org/repo/.github/workflows/build.yml" + _SHA_REF), [])
+    check("a local one cannot be pinned", calling("./.github/workflows/build.yml"), [])
+
+
+def test_injection_sources_the_first_version_missed():
+    """github-script's `script:` is JavaScript evaluated with the workflow's
+    token, and a workflow_run's head_branch is the branch name a fork chose.
+    `inputs.x` is how a workflow_dispatch input is spelled today."""
+    script = (_WF.format(on="issues") + f"      - uses: actions/github-script{_SHA_REF}\n"
+              "        with:\n          script: |\n"
+              "            core.info('${{ github.event.issue.title }}')\n")
+    check("github-script's script is an injection sink",
+          _ci_findings({".github/workflows/w.yml": script}),
+          [("CI002", "high", "github.event.issue.title")])
+    branch = _WF.format(on="workflow_run") + \
+        "      - run: git push origin \"${{ github.event.workflow_run.head_branch }}\"\n"
+    check("workflow_run.head_branch is attacker-chosen",
+          _ci_findings({".github/workflows/w.yml": branch}),
+          [("CI002", "high", "github.event.workflow_run.head_branch")])
+    dispatch = ("on:\n  workflow_dispatch:\n    inputs:\n"
+                "      kind: {type: choice, options: [a, b]}\n      note: {type: string}\n"
+                "permissions: {contents: read}\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: ./release ${{ inputs.kind }} \"${{ inputs.note }}\"\n")
+    check("an `inputs.` dispatch input is read like github.event.inputs",
+          _ci_findings({".github/workflows/w.yml": dispatch}), [("CI002", "medium", "inputs.note")])
+
+
+def test_per_job_permissions_satisfy_ci004():
+    """CI004 fired whenever the top level had no `permissions:`, even when
+    every job set its own -- then no job inherits the repository default."""
+    def jobs(second):
+        return _ci_findings({".github/workflows/w.yml":
+            "on: push\njobs:\n"
+            "  a:\n    permissions: {contents: read}\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: make\n"
+            f"  b:\n{second}    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"})
+    check("every job scoped: nothing inherits", jobs("    permissions: {}\n"), [])
+    check("one job left to the default is still reported",
+          [r for r, _s, _n in jobs("")], ["CI004"])
+
+
 def test_secrets_inherit_only_matters_across_a_trust_boundary():
     """Every `secrets: inherit` in a 60-repo corpus called a local reusable
     workflow -- same repo, same secrets, same reviewers. Flagging those added
