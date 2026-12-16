@@ -26,6 +26,12 @@ SEVERITIES = ("info", "low", "medium", "high", "critical")
 SCHEMA_VERSION = 1
 
 
+# Rules that report a check that did not happen, not a problem found: a
+# scanner that failed, or a file that could not be parsed. Never debt to
+# accept -- accepted, the broken check would stay quiet for good.
+NOT_CHECKED = frozenset({"ENGINE-ERROR", "CI000", "GL000"})
+
+
 def rank(severity: str) -> int:
     return SEVERITIES.index(severity) if severity in SEVERITIES else 0
 

@@ -23,7 +23,7 @@ from .engines import missing as engines_missing
 from .engines import networked as engines_networked
 from .engines import full_only as engines_full_only
 from .engines._tool import error as _engine_error
-from .finding import SEVERITIES, number, rank
+from .finding import NOT_CHECKED, SEVERITIES, number, rank
 from .report import gitlab, human, sarif
 
 
@@ -57,12 +57,21 @@ def _run(root: pathlib.Path, only: list[str] | None, full: bool = False,
                 # _tool.error() already enforces for a subprocess that errors
                 # applies just as much to a native engine that raises.
                 findings.append(_engine_error(name, name, str(exc)))
+        elif not (hint := getattr(engine, "missing", None)) or not hint(root):
+            # Nothing here for it to read -- no workflow, Dockerfile or
+            # lockfile -- rather than no tool to read it with: it saw
+            # everything it could, and found nothing.
+            ran.append(name)
     failed = {f.engine for f in findings if f.rule == "ENGINE-ERROR"}
+    numbered = number(findings)
+    ignored = frozenset(f.fingerprint for f in numbered if cfg.ignored(f))
     scope = baseline.Scope(
         frozenset(n for n in ran if n not in failed
                   and engines_complete(n, root, full, changed)),
-        None if changed is None else frozenset(changed))
-    return [f for f in number(findings) if not cfg.ignored(f)], scope
+        None if changed is None else frozenset(changed),
+        unread=frozenset(f.path for f in findings if f.rule in NOT_CHECKED),
+        ignored=ignored)
+    return [f for f in numbered if f.fingerprint not in ignored], scope
 
 
 def _collect(root: pathlib.Path, only: list[str] | None, full: bool = False,
@@ -237,7 +246,7 @@ def _lock(args, root: pathlib.Path, cfg: config.Config) -> int:
     findings, scope, accepted_map = _scanned(args, root, cfg)
     gone = baseline.fixed(findings, accepted_map, scope)
     kept = sorted({baseline.engine_of(e) or "unknown"
-                   for e in accepted_map.values() if not scope.covers(e)})
+                   for e in baseline.outside(accepted_map, scope).values()})
     n = baseline.save(root, findings, scope, expires_days=args.expires)
     if args.json:
         print(json.dumps({"accepted": n, "pruned": len(gone), "kept": kept,

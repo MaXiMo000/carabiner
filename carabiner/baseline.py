@@ -14,7 +14,7 @@ import pathlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from .finding import Finding
+from .finding import NOT_CHECKED, Finding
 
 BASELINE_PATH = pathlib.Path(".carabiner/baseline.json")
 
@@ -50,7 +50,8 @@ def engine_of(entry: dict) -> str | None:
 @dataclass(frozen=True)
 class Scope:
     """What one scan actually looked at: the engines that ran to completion
-    and, under --diff, the only files they read.
+    and, under --diff, the only files they read; less the files an engine
+    could not parse, and the findings .carabiner.yml tells it to ignore.
 
     Only entries inside it can be called fixed or replaced. An engine that was
     filtered out, could not run, failed, or saw part of its ground (secrets
@@ -59,10 +60,14 @@ class Scope:
     """
     engines: frozenset[str]
     paths: frozenset[str] | None = None
+    unread: frozenset[str] = frozenset()
+    ignored: frozenset[str] = frozenset()
 
-    def covers(self, entry: dict) -> bool:
+    def covers(self, fp: str, entry: dict) -> bool:
+        path = entry.get("path")
         return (engine_of(entry) in self.engines
-                and (self.paths is None or entry.get("path") in self.paths))
+                and (self.paths is None or path in self.paths)
+                and path not in self.unread and fp not in self.ignored)
 
 
 def load(root: pathlib.Path) -> dict[str, dict]:
@@ -90,7 +95,10 @@ def load(root: pathlib.Path) -> dict[str, dict]:
 
 def entry_for(f: Finding, accepted: dict[str, dict]) -> dict | None:
     """The entry that accepts this finding: its own, or the legacy entry its
-    first occurrence was accepted under, which covers every repeat."""
+    first occurrence was accepted under, which covers every repeat. A check
+    that did not run is never accepted, even by a baseline that says so."""
+    if f.rule in NOT_CHECKED:
+        return None
     entry = accepted.get(f.fingerprint)
     if entry is None:
         first = accepted.get(f.base_fingerprint)
@@ -112,7 +120,14 @@ def fixed(findings: list[Finding], accepted: dict[str, dict],
     a review that only ever reports new problems never tells anyone they are
     winning."""
     live = {f.fingerprint for f in findings}
-    return [e for fp, e in accepted.items() if fp not in live and scope.covers(e)]
+    return [e for fp, e in accepted.items() if fp not in live and scope.covers(fp, e)]
+
+
+def outside(accepted: dict[str, dict], scope: Scope) -> dict[str, dict]:
+    """The entries a lock over `scope` keeps exactly as they are. Never a
+    check that did not run: that is not debt, whoever accepted it."""
+    return {fp: e for fp, e in accepted.items()
+            if not scope.covers(fp, e) and e.get("rule") not in NOT_CHECKED}
 
 
 def save(root: pathlib.Path, findings: list[Finding], scope: Scope,
@@ -122,9 +137,9 @@ def save(root: pathlib.Path, findings: list[Finding], scope: Scope,
     Entries outside `scope` are kept exactly as they were. Rebuilding the whole
     baseline from one scan dropped every accepted finding that scan could not
     see, and with them their first_seen dates, reasons and deadlines. A check
-    that did not run (ENGINE-ERROR) is never accepted: that would hide the
-    broken check for good. Keeps first_seen for entries we already knew about,
-    so the age of the debt survives a re-lock.
+    that did not run (finding.NOT_CHECKED) is never accepted: that would hide
+    the broken check for good. Keeps first_seen for entries we already knew
+    about, so the age of the debt survives a re-lock.
     """
     path = root / BASELINE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -132,9 +147,17 @@ def save(root: pathlib.Path, findings: list[Finding], scope: Scope,
     today = date.today().isoformat()
     horizon = ((date.today() + timedelta(days=expires_days)).isoformat()
                if expires_days else None)
-    accepted = {fp: e for fp, e in existing.items() if not scope.covers(e)}
+    accepted = outside(existing, scope)
     for f in findings:
-        if f.rule == "ENGINE-ERROR":
+        if f.rule in NOT_CHECKED:
+            continue
+        if f.fingerprint in accepted:
+            # Seen again by an engine that read only part of its ground
+            # (secrets without --all): what a fuller scan recorded -- a
+            # secret's history severity and its rotate-and-purge remedy --
+            # stands. Only a new deadline applies.
+            if horizon:
+                accepted[f.fingerprint] = {**accepted[f.fingerprint], "expires": horizon}
             continue
         prior = entry_for(f, existing) or {}
         entry = {

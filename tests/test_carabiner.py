@@ -451,6 +451,113 @@ def test_baselines_written_before_repeats_were_counted_still_hold():
             check("from then on a third one is new", cli.main(["scan", "--root", str(root)]), 1)
 
 
+def _debt_fixed(root):
+    return (_json_of(["debt", "--root", str(root), "--json"]) or {}).get("fixed")
+
+
+def test_scope_edges_found_in_review():
+    """What a scan could not read, or was told to ignore, is neither fixed nor
+    replaced; an engine with nothing left to read has read everything."""
+    import tempfile
+    from carabiner import config as C
+    with tempfile.TemporaryDirectory() as tmp:
+        root, wf = _workflow_repo(tmp, _ONE_JOB)
+        with _quiet():
+            cli_main = __import__("carabiner.cli", fromlist=["main"]).main
+            cli_main(["lock", "--root", str(root)])
+        before = baseline.load(root)
+
+        # A workflow that no longer parses was skipped, not cleaned.
+        wf.write_text(_ONE_JOB + "  broken: [\n", encoding="utf-8")
+        check("an unparseable file's findings are not called fixed", _debt_fixed(root), 0)
+        with _quiet():
+            cli_main(["lock", "--root", str(root)])
+        check("and lock keeps what was accepted in it",
+              {fp: e for fp, e in baseline.load(root).items() if fp in before}, before)
+
+        # An ignore rule hides findings; it does not fix them.
+        wf.write_text(_ONE_JOB, encoding="utf-8")
+        (root / C.CONFIG_NAME).write_text(
+            "ignore:\n  - check: CI002\n    reason: tracked in the security backlog\n", encoding="utf-8")
+        check("an ignored finding is not called fixed", _debt_fixed(root), 0)
+        with _quiet():
+            cli_main(["lock", "--root", str(root)])
+        check("and lock leaves its entry as it was",
+              [e["first_seen"] for e in baseline.load(root).values() if e["rule"] == "CI002"],
+              [e["first_seen"] for e in before.values() if e["rule"] == "CI002"])
+        (root / C.CONFIG_NAME).unlink()
+
+        # Every workflow deleted: the ci engine has nothing to read, so its
+        # entries are fixed -- not kept forever, waiting to accept a re-added file.
+        wf.unlink()
+        wf.parent.rmdir()
+        check("an engine with nothing left to read reports its entries fixed",
+              _debt_fixed(root) >= 1, True)
+        with _quiet():
+            cli_main(["lock", "--root", str(root)])
+        check("and lock prunes them", [e for e in baseline.load(root).values() if e["rule"] == "CI002"], [])
+
+
+def test_a_partial_scan_never_weakens_what_a_full_one_accepted():
+    """A plain lock reads no history, so it saw only the working-tree copy of a
+    secret that --all had accepted from history -- and overwrote the entry
+    with the tree's lower severity and its 'just delete it' remedy."""
+    import dataclasses, tempfile
+    from carabiner import cli
+    from carabiner.engines import secrets
+    tree = Finding("secrets", "SECRET-aws", "high", "app.py", "AWS key", snippet="aws=REDACTED")
+    hist = dataclasses.replace(tree, severity="critical",
+                               message="AWS key (in history, commit 8f4b7f84)")
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, _ONE_JOB)
+        baseline.save(root, [hist], EVERYTHING)
+        saved = (secrets.available, secrets.run, secrets.missing)
+        secrets.available = lambda root: True
+        secrets.missing = lambda root: None
+        secrets.run = lambda root, full=False, changed=None: [tree]
+        try:
+            with _quiet():
+                cli.main(["lock", "--root", str(root), "--expires", "30"])
+        finally:
+            secrets.available, secrets.run, secrets.missing = saved
+        entry = baseline.load(root)[tree.fingerprint]
+        check("the history entry keeps its severity and message",
+              (entry["severity"], entry["message"]), (hist.severity, hist.message))
+        check("while the new deadline still applies", "expires" in entry, True)
+
+
+def test_an_accepted_engine_error_is_never_honoured():
+    """lock no longer accepts ENGINE-ERROR, but a baseline written by 0.4 can
+    hold one. Matched, it kept a broken scanner silent for good -- and a
+    failed engine is out of scope, so lock could never remove it."""
+    import json as _json, tempfile
+    from carabiner import cli
+    from carabiner.engines._tool import error
+
+    def boom(root, full=False, changed=None):
+        raise RuntimeError("engine bug")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, _ONE_JOB)
+        err = error("ci", "ci", "engine bug")
+        path = root / baseline.BASELINE_PATH
+        path.parent.mkdir()
+        path.write_text(_json.dumps({"version": 1, "accepted": {err.fingerprint: {
+            "rule": err.rule, "path": err.path, "severity": err.severity, "message": err.message,
+            "first_seen": "2026-01-02", "reason": "accepted at carabiner init"}}}), encoding="utf-8")
+        original = ALL["ci"].run
+        ALL["ci"].run = boom
+        try:
+            check("the failure is new, not accepted",
+                  _exit_code(["scan", "--root", str(root), "--fail-on", "low"]), 1)
+            with _quiet():
+                cli.main(["lock", "--root", str(root)])
+        finally:
+            ALL["ci"].run = original
+        check("and lock drops the old entry",
+              [e for e in baseline.load(root).values() if e["rule"] == "ENGINE-ERROR"], [])
+
+
 def test_an_unreadable_baseline_is_an_error_not_an_empty_one():
     """Read as empty, a broken baseline fails every build; read as anything
     else it can hide a finding. Either way the answer is to say so."""

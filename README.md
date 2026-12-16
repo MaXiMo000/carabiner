@@ -311,9 +311,11 @@ and `carabiner fix` clear.
 - The published Docker image is `linux/amd64` only.
 - Without `--diff` the fast path scans the whole working tree, so a very large
   monorepo can exceed the 2s target.
-- `--diff` gives the secrets engine only the staged lines, so it cannot tell a
-  second key of an accepted key's shape from the first. The scan without
-  `--diff`, which reads whole files, counts them.
+- Once gitleaks redacts them, two keys of the same shape in one file look
+  identical. The working-tree scan counts them; `--diff`, which reads only
+  staged lines, and the history scan, which sees a key again in every commit
+  that touches its line, do not. A second key committed and deleted again
+  between two scans is not told apart from the first.
 - History is only as deep as the clone. A shallow CI checkout shows `--all`
   one commit (hence `fetch-depth: 0` above), and `lock` never prunes accepted
   history secrets from a shallow clone.
