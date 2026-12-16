@@ -451,6 +451,23 @@ def test_baselines_written_before_repeats_were_counted_still_hold():
             check("from then on a third one is new", cli.main(["scan", "--root", str(root)]), 1)
 
 
+def test_an_unreadable_baseline_is_an_error_not_an_empty_one():
+    """Read as empty, a broken baseline fails every build; read as anything
+    else it can hide a finding. Either way the answer is to say so."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _wf = _workflow_repo(tmp, _ONE_JOB)
+        path = root / baseline.BASELINE_PATH
+        path.parent.mkdir()
+        for body in ("{not json", '{"version": 99, "accepted": {}}',
+                     '{"version": 2, "accepted": ["a"]}'):
+            path.write_text(body, encoding="utf-8")
+            check(f"{body!r} stops scan and lock with exit 2",
+                  (_exit_code(["scan", "--root", str(root)]),
+                   _exit_code(["lock", "--root", str(root)])), (2, 2))
+            check("and lock leaves it as it was", path.read_text(encoding="utf-8"), body)
+
+
 def test_unscanned_debt_is_not_called_fixed():
     """`debt`, the scan report and the PR summary all counted every accepted
     entry a scan had not looked at as 'fixed'. A plain scan does not run the
@@ -2397,7 +2414,7 @@ def main():
     # A floor, not a target. Three separate edits in one session silently
     # deleted whole blocks of tests by replacing a range that spanned them;
     # each time the suite went green with fewer tests and said nothing.
-    FLOOR = 99
+    FLOOR = 100
     if len(tests) < FLOOR:
         raise SystemExit(f"test suite shrank: {len(tests)} < {FLOOR}. "
                          "An edit probably deleted tests -- check git diff.")

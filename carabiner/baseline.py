@@ -27,6 +27,7 @@ class BaselineError(ValueError):
     """The baseline exists and cannot be read. Never guessed at: read as empty
     it fails every build, read as anything else it can hide a finding."""
 
+
 # Rule prefix -> engine, for entries written before the engine was recorded.
 _RULE_ENGINE = (("SECRET-", "secrets"), ("DEP-", "deps"), ("REPO", "repo"),
                 ("DOCK", "docker"), ("K8S", "kubernetes"), ("CI", "ci"),
@@ -80,6 +81,8 @@ def load(root: pathlib.Path) -> dict[str, dict]:
         raise BaselineError(f"{BASELINE_PATH} has format {version!r}; this carabiner "
                             f"reads up to {VERSION}, so upgrade carabiner")
     accepted = data.get("accepted") or {}
+    if not isinstance(accepted, dict) or not all(isinstance(e, dict) for e in accepted.values()):
+        raise BaselineError(f"{BASELINE_PATH} has no readable `accepted` entries")
     if version < 2:
         accepted = {fp: {**e, "legacy": True} for fp, e in accepted.items()}
     return accepted
