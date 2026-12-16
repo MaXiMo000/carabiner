@@ -17,6 +17,8 @@ from carabiner.engines import ALL
 from carabiner.finding import Finding, redact
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+# A scan that ran every engine to completion.
+EVERYTHING = baseline.Scope(frozenset(ALL))
 FAILURES = []
 CHECKS = [0]
 
@@ -255,7 +257,7 @@ def _ratchet_body(tmp):
     findings = scan(FIXTURES / "ci_unpinned_action")
     check("fixture has findings to accept", len(findings) > 0, True)
 
-    n = baseline.save(tmp, findings)
+    n = baseline.save(tmp, findings, EVERYTHING)
     check("all findings accepted", n, len(findings))
 
     new, accepted = baseline.partition(findings, baseline.load(tmp))
@@ -265,6 +267,118 @@ def _ratchet_body(tmp):
     fresh = Finding("ci", "CI001", "critical", "new.yml", "brand new")
     new2, _ = baseline.partition(findings + [fresh], baseline.load(tmp))
     check("a new finding still fails", [f.rule for f in new2], ["CI001"])
+
+
+def _quiet():
+    import contextlib, io
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+def _adopted_repo(tmp):
+    """A repo whose baseline holds a ci and a repo finding from a scan, plus
+    the kind of entries only `--all` produces: a dependency advisory and a
+    secret that is in history alone."""
+    import shutil
+    from carabiner.cli import _run
+    root = pathlib.Path(tmp) / "r"
+    shutil.copytree(FIXTURES / "ci_no_permissions", root)
+    (root / "SECURITY.md").unlink()
+    dep = Finding("deps", "DEP-CVE-2019-19844", "critical", "requirements.txt",
+                  "django 2.2.0: account takeover", snippet="django@2.2.0")
+    hist = Finding("secrets", "SECRET-private-key", "critical", "old/id_rsa",
+                   "Private Key (in history, commit 8f4b7f84)", snippet="REDACTED")
+    found, scope = _run(root, None, full=True)
+    baseline.save(root, found + [dep, hist], scope, reason="accepted at init")
+    return root, dep, hist
+
+
+def test_lock_replaces_only_what_it_scanned():
+    """`lock` rebuilt the whole baseline from whatever it had just scanned. A
+    plain `lock` dropped the dependency and history-secret entries that only
+    `--all` can see, and `lock --engine repo` wiped every accepted CI finding,
+    along with its first_seen date, reason and expiry."""
+    import tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, dep, hist = _adopted_repo(tmp)
+        before = baseline.load(root)
+        check("the adopted baseline holds ci, repo, deps and secrets entries",
+              sorted({e["rule"][:4] for e in before.values()}),
+              ["CI00", "DEP-", "REPO", "SECR"])
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root)])
+        check("a plain lock keeps what only --all can see", baseline.load(root), before)
+
+        with _quiet():
+            cli.main(["lock", "--root", str(root), "--engine", "repo"])
+        check("lock --engine repo leaves every other engine's entries alone",
+              baseline.load(root), before)
+
+        # Inside its scope, lock still prunes what has been fixed.
+        (root / "SECURITY.md").write_text("Report privately.\n", encoding="utf-8")
+        with _quiet():
+            cli.main(["lock", "--root", str(root), "--engine", "repo"])
+        after = baseline.load(root)
+        check("a fixed finding in scope is pruned",
+              sorted(e["rule"] for e in after.values()),
+              sorted(e["rule"] for e in before.values() if e["rule"] != "REPO003"))
+        check("and what stays keeps its history",
+              after[dep.fingerprint]["reason"], "accepted at init")
+
+
+def test_lock_never_accepts_a_check_that_did_not_run():
+    """A scanner that failed is not debt to accept: locking its ENGINE-ERROR
+    would hide the broken check for good. Nor is its silence evidence that
+    what it accepted before has been fixed."""
+    import tempfile
+    from carabiner import cli
+
+    def boom(root, full=False, changed=None):
+        raise RuntimeError("engine bug")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _dep, _hist = _adopted_repo(tmp)
+        before = baseline.load(root)
+        original = ALL["ci"].run
+        ALL["ci"].run = boom
+        try:
+            with _quiet():
+                cli.main(["lock", "--root", str(root)])
+        finally:
+            ALL["ci"].run = original
+        after = baseline.load(root)
+        check("the failure is not accepted",
+              [e for e in after.values() if e["rule"] == "ENGINE-ERROR"], [])
+        check("and the failed engine's entries are kept", after, before)
+
+
+def test_unscanned_debt_is_not_called_fixed():
+    """`debt`, the scan report and the PR summary all counted every accepted
+    entry a scan had not looked at as 'fixed'. A plain scan does not run the
+    deps engine, so its advisories were announced as fixed on every PR."""
+    import contextlib, io, tempfile
+    from carabiner import cli
+    with tempfile.TemporaryDirectory() as tmp:
+        root, dep, _hist = _adopted_repo(tmp)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.main(["debt", "--root", str(root)])
+        check("debt does not call unscanned entries fixed", "fixed" in out.getvalue(), False)
+        summary = pathlib.Path(tmp) / "s.md"
+        with _quiet():
+            cli.main(["scan", "--root", str(root), "--summary", str(summary)])
+        check("nor does the PR summary", "fixed" in summary.read_text(encoding="utf-8"), False)
+
+        entries = baseline.load(root)
+        everything = baseline.Scope(frozenset({"ci", "repo", "deps", "secrets"}))
+        check("an entry in scope and not found is fixed",
+              [e["rule"] for e in baseline.fixed([], entries, everything)
+               if e["rule"].startswith("DEP-")], [dep.rule])
+        diff = baseline.Scope(everything.engines, frozenset({"requirements.txt"}))
+        check("under --diff only the changed files can be fixed",
+              sorted(e["path"] for e in baseline.fixed([], entries, diff)),
+              ["requirements.txt"])
 
 
 def test_scan_is_fast_enough():
@@ -778,7 +892,7 @@ def test_accepted_debt_can_expire():
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         findings = scan(FIXTURES / "ci_unpinned_action")
-        baseline.save(root, findings, expires_days=30)
+        baseline.save(root, findings, EVERYTHING, expires_days=30)
         acc = baseline.load(root)
         check("an expiry date is recorded",
               all("expires" in e for e in acc.values()), True)
@@ -801,12 +915,12 @@ def test_fixed_findings_are_noticed():
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         findings = scan(FIXTURES / "ci_unpinned_action")
-        baseline.save(root, findings)
+        baseline.save(root, findings, EVERYTHING)
         acc = baseline.load(root)
         check("nothing fixed while the findings remain",
-              baseline.fixed(findings, acc), [])
+              baseline.fixed(findings, acc, EVERYTHING), [])
         check("removing one is detected as fixed",
-              len(baseline.fixed(findings[:-1], acc)), 1)
+              len(baseline.fixed(findings[:-1], acc, EVERYTHING)), 1)
 
 
 def test_pr_summary_stays_short():

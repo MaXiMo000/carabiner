@@ -153,6 +153,18 @@ def _scan_staged(binary: str, root: pathlib.Path) -> list[Finding]:
             return [_err(f"unparseable report: {e}")]
 
 
+def _has_history(root: pathlib.Path) -> bool:
+    return (root / ".git").exists()
+
+
+def complete(root: pathlib.Path, full: bool, changed: set[str] | None) -> bool:
+    """Only a full scan of a whole clone sees every secret it could report:
+    without --all no history is read, --diff reads only staged lines, and a
+    shallow clone holds only the newest commits."""
+    return (full and changed is None and _has_history(root)
+            and not (root / ".git" / "shallow").exists())
+
+
 def run(root: pathlib.Path, full: bool = False,
         changed: set[str] | None = None) -> list[Finding]:
     """History scanning is `full` only.
@@ -169,7 +181,7 @@ def run(root: pathlib.Path, full: bool = False,
         # made --diff slower than a full scan in the first implementation.
         return _scan_staged(binary, root)
     findings = _scan(binary, root, history=False)
-    if full and (root / ".git").exists():
+    if full and _has_history(root):
         findings += _scan(binary, root, history=True)
     if changed is not None:
         findings = [f for f in findings

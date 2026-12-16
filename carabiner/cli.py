@@ -16,6 +16,7 @@ import time
 
 from . import baseline, config, drill
 from .engines import ALL
+from .engines import complete as engines_complete
 from .engines import missing as engines_missing
 from .engines import networked as engines_networked
 from .engines import full_only as engines_full_only
@@ -24,11 +25,12 @@ from .finding import rank
 from .report import gitlab, human, sarif
 
 
-def _collect(root: pathlib.Path, only: list[str] | None, full: bool = False,
-             cfg: config.Config | None = None, offline: bool = False,
-             changed: set[str] | None = None):
+def _run(root: pathlib.Path, only: list[str] | None, full: bool = False,
+         cfg: config.Config | None = None, offline: bool = False,
+         changed: set[str] | None = None):
+    """-> (findings, scope): what was found, and what was looked at to find it."""
     cfg = cfg or config.Config()
-    findings = []
+    findings, ran = [], []
     for name, engine in ALL.items():
         if only and name not in only:
             continue
@@ -43,6 +45,7 @@ def _collect(root: pathlib.Path, only: list[str] | None, full: bool = False,
         if not full and engines_full_only(name) and not only:
             continue
         if engine.available(root):
+            ran.append(name)
             try:
                 findings.extend(engine.run(root, full, changed))
             except Exception as exc:  # noqa: BLE001 -- see below
@@ -52,7 +55,18 @@ def _collect(root: pathlib.Path, only: list[str] | None, full: bool = False,
                 # _tool.error() already enforces for a subprocess that errors
                 # applies just as much to a native engine that raises.
                 findings.append(_engine_error(name, name, str(exc)))
-    return [f for f in dedupe(findings) if not cfg.ignored(f)]
+    failed = {f.engine for f in findings if f.rule == "ENGINE-ERROR"}
+    scope = baseline.Scope(
+        frozenset(n for n in ran if n not in failed
+                  and engines_complete(n, root, full, changed)),
+        None if changed is None else frozenset(changed))
+    return [f for f in dedupe(findings) if not cfg.ignored(f)], scope
+
+
+def _collect(root: pathlib.Path, only: list[str] | None, full: bool = False,
+             cfg: config.Config | None = None, offline: bool = False,
+             changed: set[str] | None = None):
+    return _run(root, only, full, cfg, offline, changed)[0]
 
 
 def dedupe(findings):
@@ -108,7 +122,7 @@ def _init(root: pathlib.Path, dry_run: bool) -> int:
           else f"\nwriting {config.CONFIG_NAME}:")
     print("".join(f"  | {line}\n" for line in body.splitlines()))
 
-    findings = _collect(root, None, full=True)
+    findings, scope = _run(root, None, full=True)
     print(f"first scan: {len(findings)} findings")
 
     if dry_run:
@@ -119,7 +133,7 @@ def _init(root: pathlib.Path, dry_run: bool) -> int:
         print(f"{config.CONFIG_NAME} already exists -- left alone.")
     else:
         cfg_path.write_text(body, encoding="utf-8")
-    n = baseline.save(root, findings, reason="accepted at carabiner init")
+    n = baseline.save(root, findings, scope, reason="accepted at carabiner init")
 
     print(f"ratcheted {n} findings into {baseline.BASELINE_PATH}\n")
     print("CI is green from here, and only NEW findings will fail it.")
@@ -204,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             print("error: --diff needs a git repository; git could not list "
                   "changed files", file=sys.stderr)
             return 2
-    findings = _collect(root, args.engines, args.full, cfg, args.offline, changed)
+    findings, scope = _run(root, args.engines, args.full, cfg, args.offline, changed)
     skipped = engines_missing(root)
     if args.diff:
         skipped.append(("--diff", f"only the {len(changed)} changed file(s) were "
@@ -221,17 +235,24 @@ def main(argv: list[str] | None = None) -> int:
                     for n in ALL if engines_networked(n)]
     accepted_map = baseline.load(root)
     new, accepted = baseline.partition(findings, accepted_map)
+    gone = baseline.fixed(findings, accepted_map, scope)
 
     if args.command == "lock":
-        n = baseline.save(root, findings, expires_days=args.expires)
+        kept = sorted({baseline.engine_of(e) or "unknown"
+                       for e in accepted_map.values() if not scope.covers(e)})
+        n = baseline.save(root, findings, scope, expires_days=args.expires)
         print(f"ratcheted: {n} findings accepted -> {baseline.BASELINE_PATH}")
+        if gone:
+            print(f"pruned {len(gone)} that are fixed.")
+        if kept:
+            print(f"kept as they were: what this run did not fully scan "
+                  f"({', '.join(kept)}); `carabiner lock --all` re-checks them.")
         if args.expires:
             print(f"expires in {args.expires} days, after which they fail again.")
         print("only new findings will fail the build from here.")
         return 0
 
     if args.command == "debt":
-        gone = baseline.fixed(findings, accepted_map)
         overdue = 0
         for _fp, e in sorted(accepted_map.items(),
                             key=lambda kv: -rank(kv[1]["severity"])):
@@ -258,7 +279,6 @@ def main(argv: list[str] | None = None) -> int:
         new = [f for f in new if rank(f.severity) > rank("info")]
         hidden = before - len(new)
 
-    gone = baseline.fixed(findings, accepted_map)
     if args.summary:
         # Deliberately terse. A bot that restates the entire backlog on every PR
         # gets muted, and then the two lines that mattered are muted with it.

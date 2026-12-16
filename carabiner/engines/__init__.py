@@ -22,6 +22,15 @@ def full_only(name: str) -> bool:
     return bool(getattr(ALL[name], "FULL_ONLY", False))
 
 
+def complete(name: str, root: pathlib.Path, full: bool,
+             changed: set[str] | None) -> bool:
+    """Does one run of this engine see everything it can report here? An engine
+    that reads only part of its ground cannot tell what it accepted before has
+    been fixed. Engines that always read all of it say nothing."""
+    fn = getattr(ALL[name], "complete", None)
+    return fn(root, full, changed) if fn else True
+
+
 def missing(root: pathlib.Path) -> list[tuple[str, str]]:
     """[(engine, install hint)] for engines that could contribute here but can't run."""
     out = []

@@ -11,11 +11,48 @@ from __future__ import annotations
 
 import json
 import pathlib
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from .finding import Finding
 
 BASELINE_PATH = pathlib.Path(".carabiner/baseline.json")
+
+# Rule prefix -> engine, for entries written before the engine was recorded.
+_RULE_ENGINE = (("SECRET-", "secrets"), ("DEP-", "deps"), ("REPO", "repo"),
+                ("DOCK", "docker"), ("K8S", "kubernetes"), ("CI", "ci"),
+                ("GL", "ci"), ("JEN", "ci"), ("AZP", "ci"))
+_TOOL_ENGINE = {"gitleaks": "secrets", "osv-scanner": "deps"}
+
+
+def engine_of(entry: dict) -> str | None:
+    """The engine an accepted entry belongs to, or None if it cannot be told.
+    An entry no engine owns is in no scan's scope, so it is never dropped."""
+    if entry.get("engine"):
+        return entry["engine"]
+    rule = str(entry.get("rule", ""))
+    if rule == "ENGINE-ERROR":
+        path = str(entry.get("path", ""))
+        return _TOOL_ENGINE.get(path, path or None)
+    return next((engine for prefix, engine in _RULE_ENGINE if rule.startswith(prefix)), None)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What one scan actually looked at: the engines that ran to completion
+    and, under --diff, the only files they read.
+
+    Only entries inside it can be called fixed or replaced. An engine that was
+    filtered out, could not run, failed, or saw part of its ground (secrets
+    without --all reads no history) says nothing about what it accepted
+    before, and silence from it is not evidence that anything was fixed.
+    """
+    engines: frozenset[str]
+    paths: frozenset[str] | None = None
+
+    def covers(self, entry: dict) -> bool:
+        return (engine_of(entry) in self.engines
+                and (self.paths is None or entry.get("path") in self.paths))
 
 
 def load(root: pathlib.Path) -> dict[str, dict]:
@@ -34,29 +71,40 @@ def expired(entry: dict, today: str | None = None) -> bool:
     return bool(stamp) and stamp < (today or date.today().isoformat())
 
 
-def fixed(findings: list[Finding], accepted: dict[str, dict]) -> list[dict]:
-    """Accepted entries whose finding is gone. Worth saying out loud -- a review
-    that only ever reports new problems never tells anyone they are winning."""
+def fixed(findings: list[Finding], accepted: dict[str, dict],
+          scope: Scope) -> list[dict]:
+    """Accepted entries in scope whose finding is gone. Worth saying out loud --
+    a review that only ever reports new problems never tells anyone they are
+    winning."""
     live = {f.fingerprint for f in findings}
-    return [e for fp, e in accepted.items() if fp not in live]
+    return [e for fp, e in accepted.items() if fp not in live and scope.covers(e)]
 
 
-def save(root: pathlib.Path, findings: list[Finding], reason: str = "",
-         expires_days: int | None = None) -> int:
-    """Accept everything currently found. Keeps first_seen for entries we
-    already knew about, so the age of the debt survives a re-lock."""
+def save(root: pathlib.Path, findings: list[Finding], scope: Scope,
+         reason: str = "", expires_days: int | None = None) -> int:
+    """Accept what this scan found, replacing only what it looked at.
+
+    Entries outside `scope` are kept exactly as they were. Rebuilding the whole
+    baseline from one scan dropped every accepted finding that scan could not
+    see, and with them their first_seen dates, reasons and deadlines. A check
+    that did not run (ENGINE-ERROR) is never accepted: that would hide the
+    broken check for good. Keeps first_seen for entries we already knew about,
+    so the age of the debt survives a re-lock.
+    """
     path = root / BASELINE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = load(root)
     today = date.today().isoformat()
     horizon = ((date.today() + timedelta(days=expires_days)).isoformat()
                if expires_days else None)
-    accepted = {}
+    accepted = {fp: e for fp, e in existing.items() if not scope.covers(e)}
     for f in findings:
+        if f.rule == "ENGINE-ERROR":
+            continue
         prior = existing.get(f.fingerprint, {})
         entry = {
-            "rule": f.rule, "path": f.path, "severity": f.severity,
-            "message": f.message,
+            "engine": f.engine, "rule": f.rule, "path": f.path,
+            "severity": f.severity, "message": f.message,
             "first_seen": prior.get("first_seen", today),
             "reason": prior.get("reason") or reason,
         }
